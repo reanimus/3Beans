@@ -20,6 +20,7 @@
 #include <wx/filename.h>
 #include <wx/stdpaths.h>
 #include "b3_app.h"
+#include "../scripting/cli.h"
 
 int b3App::audBufSize = 1024;
 int b3App::keyBinds[] = {
@@ -52,35 +53,17 @@ bool b3App::OnInit() {
     };
     Settings::add(platSettings);
 
-    // Try to load the settings file
-    if (FILE *file = fopen("3beans.ini", "r")) {
-        // Load from the working directory if a file exists
-        fclose(file);
-        Settings::load();
-    }
-    else {
-        // Load from the system-specific application settings directory
-        std::string settingsDir;
-        wxStandardPaths &paths = wxStandardPaths::Get();
-#if defined(WINDOWS) || defined(MACOS) || !wxCHECK_VERSION(3, 1, 0)
-        settingsDir = paths.GetUserDataDir().mb_str(wxConvUTF8);
-#else
-        paths.SetFileLayout(wxStandardPaths::FileLayout_XDG);
-        settingsDir = paths.GetUserConfigDir().mb_str(wxConvUTF8);
-        settingsDir += "/3beans";
-#endif
-        Settings::load(settingsDir);
-    }
+    SetAppName("3Beans");
+    Settings::load(launchOptions.configDir.empty() ? defaultConfigDir() : launchOptions.configDir);
 
     // Initialize audio and the frame
-    Pa_Initialize();
-    SetAppName("3Beans");
+    audioInitialized = Pa_Initialize() == paNoError;
     frame = new b3Frame();
     return true;
 }
 
 int b3App::OnExit() {
     // Clean up audio before exiting
-    Pa_Terminate();
+    if (audioInitialized) Pa_Terminate();
     return wxApp::OnExit();
 }

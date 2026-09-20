@@ -30,6 +30,7 @@ public:
 
 private:
     b3Frame *frame;
+    bool audioInitialized = false;
 
     bool OnInit();
     int OnExit();
