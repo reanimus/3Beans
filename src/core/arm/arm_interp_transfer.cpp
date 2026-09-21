@@ -1106,13 +1106,11 @@ int ArmInterp::mrc(uint32_t opcode) { // MRC Pn,<cpopc>,Rd,Cn,Cm,<cp>
     switch (pn) {
     case 10: // VFP11 (single)
         if (id == ARM9) break; // ARM11-exclusive
-        core.vfp11s[id].readSingleS(cpopc, rd, cn, cm, cp);
-        return 1;
+        return core.vfp11s[id].readSingleS(cpopc, rd, cn, cm, cp) ? 1 : unhandledInstruction();
 
     case 11: // VFP11 (double)
         if (id == ARM9) break; // ARM11-exclusive
-        core.vfp11s[id].readSingleD(cpopc, rd, cn, cm, cp);
-        return 1;
+        return core.vfp11s[id].readSingleD(cpopc, rd, cn, cm, cp) ? 1 : unhandledInstruction();
 
     case 15: // CP15
         *rd = core.cp15.readReg(id, cn, cm, cp);
@@ -1124,7 +1122,7 @@ int ArmInterp::mrc(uint32_t opcode) { // MRC Pn,<cpopc>,Rd,Cn,Cm,<cp>
         LOG_CRIT("Single read from invalid ARM9 coprocessor: CP%d\n", pn);
     else
         LOG_CRIT("Single read from invalid ARM11 core %d coprocessor: CP%d\n", id, pn);
-    return 1;
+    return unhandledInstruction();
 }
 
 int ArmInterp::mcr(uint32_t opcode) { // MCR Pn,<cpopc>,Rd,Cn,Cm,<cp>
@@ -1140,13 +1138,11 @@ int ArmInterp::mcr(uint32_t opcode) { // MCR Pn,<cpopc>,Rd,Cn,Cm,<cp>
     switch (pn) {
     case 10: // VFP11 (single)
         if (id == ARM9) break; // ARM11-exclusive
-        core.vfp11s[id].writeSingleS(cpopc, rd, cn, cm, cp);
-        return 1;
+        return core.vfp11s[id].writeSingleS(cpopc, rd, cn, cm, cp) ? 1 : unhandledInstruction();
 
     case 11: // VFP11 (double)
         if (id == ARM9) break; // ARM11-exclusive
-        core.vfp11s[id].writeSingleD(cpopc, rd, cn, cm, cp);
-        return 1;
+        return core.vfp11s[id].writeSingleD(cpopc, rd, cn, cm, cp) ? 1 : unhandledInstruction();
 
     case 15: // CP15
         core.cp15.writeReg(id, cn, cm, cp, rd);
@@ -1158,7 +1154,7 @@ int ArmInterp::mcr(uint32_t opcode) { // MCR Pn,<cpopc>,Rd,Cn,Cm,<cp>
         LOG_CRIT("Single write to invalid ARM9 coprocessor: CP%d\n", pn);
     else
         LOG_CRIT("Single write to invalid ARM11 core %d coprocessor: CP%d\n", id, pn);
-    return 1;
+    return unhandledInstruction();
 }
 
 int ArmInterp::mrrc(uint32_t opcode) { // MRRC Pn,<cpopc>,Rd,Rn,Cm
@@ -1173,13 +1169,11 @@ int ArmInterp::mrrc(uint32_t opcode) { // MRRC Pn,<cpopc>,Rd,Rn,Cm
     switch (pn) {
     case 10: // VFP11 (single)
         if (id == ARM9) break; // ARM11-exclusive
-        core.vfp11s[id].readDoubleS(cpopc, rd, rn, cm);
-        return 1;
+        return core.vfp11s[id].readDoubleS(cpopc, rd, rn, cm) ? 1 : unhandledInstruction();
 
     case 11: // VFP11 (double)
         if (id == ARM9) break; // ARM11-exclusive
-        core.vfp11s[id].readDoubleD(cpopc, rd, rn, cm);
-        return 1;
+        return core.vfp11s[id].readDoubleD(cpopc, rd, rn, cm) ? 1 : unhandledInstruction();
     }
 
     // Catch double reads from unhandled/invalid coprocessors
@@ -1187,7 +1181,7 @@ int ArmInterp::mrrc(uint32_t opcode) { // MRRC Pn,<cpopc>,Rd,Rn,Cm
         LOG_CRIT("Double read from %s ARM9 coprocessor: CP%d\n", pn == 15 ? "unhandled" : "invalid", pn);
     else
         LOG_CRIT("Double read from %s ARM11 core %d coprocessor: CP%d\n", pn == 15 ? "unhandled" : "invalid", id, pn);
-    return 1;
+    return unhandledInstruction();
 }
 
 int ArmInterp::mcrr(uint32_t opcode) { // MCRR Pn,<cpopc>,Rd,Rn,Cm
@@ -1202,13 +1196,11 @@ int ArmInterp::mcrr(uint32_t opcode) { // MCRR Pn,<cpopc>,Rd,Rn,Cm
     switch (pn) {
     case 10: // VFP11 (single)
         if (id == ARM9) break; // ARM11-exclusive
-        core.vfp11s[id].writeDoubleS(cpopc, rd, rn, cm);
-        return 1;
+        return core.vfp11s[id].writeDoubleS(cpopc, rd, rn, cm) ? 1 : unhandledInstruction();
 
     case 11: // VFP11 (double)
         if (id == ARM9) break; // ARM11-exclusive
-        core.vfp11s[id].writeDoubleD(cpopc, rd, rn, cm);
-        return 1;
+        return core.vfp11s[id].writeDoubleD(cpopc, rd, rn, cm) ? 1 : unhandledInstruction();
     }
 
     // Catch double writes to unhandled/invalid coprocessors
@@ -1216,7 +1208,7 @@ int ArmInterp::mcrr(uint32_t opcode) { // MCRR Pn,<cpopc>,Rd,Rn,Cm
         LOG_CRIT("Double write to %s ARM9 coprocessor: CP%d\n", pn == 15 ? "unhandled" : "invalid", pn);
     else
         LOG_CRIT("Double write to %s ARM11 core %d coprocessor: CP%d\n", pn == 15 ? "unhandled" : "invalid", id, pn);
-    return 1;
+    return unhandledInstruction();
 }
 
 int ArmInterp::ldc(uint32_t opcode) { // LDC Pn,Cd,<Address>
@@ -1231,13 +1223,11 @@ int ArmInterp::ldc(uint32_t opcode) { // LDC Pn,Cd,<Address>
     switch (pn) {
     case 10: // VFP11 (single)
         if (id == ARM9) break; // ARM11-exclusive
-        core.vfp11s[id].loadMemoryS(cpopc, cd, rn, ofs);
-        return 1;
+        return core.vfp11s[id].loadMemoryS(cpopc, cd, rn, ofs) ? 1 : unhandledInstruction();
 
     case 11: // VFP11 (double)
         if (id == ARM9) break; // ARM11-exclusive
-        core.vfp11s[id].loadMemoryD(cpopc, cd, rn, ofs);
-        return 1;
+        return core.vfp11s[id].loadMemoryD(cpopc, cd, rn, ofs) ? 1 : unhandledInstruction();
     }
 
     // Catch memory loads to unhandled/invalid coprocessors
@@ -1245,7 +1235,7 @@ int ArmInterp::ldc(uint32_t opcode) { // LDC Pn,Cd,<Address>
         LOG_CRIT("Memory load to %s ARM9 coprocessor: CP%d\n", pn == 15 ? "unhandled" : "invalid", pn);
     else
         LOG_CRIT("Memory load to %s ARM11 core %d coprocessor: CP%d\n", pn == 15 ? "unhandled" : "invalid", id, pn);
-    return 1;
+    return unhandledInstruction();
 }
 
 int ArmInterp::stc(uint32_t opcode) { // STC Pn,Cd,<Address>
@@ -1260,13 +1250,11 @@ int ArmInterp::stc(uint32_t opcode) { // STC Pn,Cd,<Address>
     switch (pn) {
     case 10: // VFP11 (single)
         if (id == ARM9) break; // ARM11-exclusive
-        core.vfp11s[id].storeMemoryS(cpopc, cd, rn, ofs);
-        return 1;
+        return core.vfp11s[id].storeMemoryS(cpopc, cd, rn, ofs) ? 1 : unhandledInstruction();
 
     case 11: // VFP11 (double)
         if (id == ARM9) break; // ARM11-exclusive
-        core.vfp11s[id].storeMemoryD(cpopc, cd, rn, ofs);
-        return 1;
+        return core.vfp11s[id].storeMemoryD(cpopc, cd, rn, ofs) ? 1 : unhandledInstruction();
     }
 
     // Catch memory stores from unhandled/invalid coprocessors
@@ -1274,7 +1262,7 @@ int ArmInterp::stc(uint32_t opcode) { // STC Pn,Cd,<Address>
         LOG_CRIT("Memory store from %s ARM9 coprocessor: CP%d\n", pn == 15 ? "unhandled" : "invalid", pn);
     else
         LOG_CRIT("Memory store from %s ARM11 core %d coprocessor: CP%d\n", pn == 15 ? "unhandled" : "invalid", id, pn);
-    return 1;
+    return unhandledInstruction();
 }
 
 int ArmInterp::cdp(uint32_t opcode) { // CDP Pn,<cpopc>,Cd,Cn,Cm,<cp>
@@ -1290,13 +1278,11 @@ int ArmInterp::cdp(uint32_t opcode) { // CDP Pn,<cpopc>,Cd,Cn,Cm,<cp>
     switch (pn) {
     case 10: // VFP11 (single)
         if (id == ARM9) break; // ARM11-exclusive
-        core.vfp11s[id].dataOperS(cpopc, cd, cn, cm, cp);
-        return 1;
+        return core.vfp11s[id].dataOperS(cpopc, cd, cn, cm, cp) ? 1 : unhandledInstruction();
 
     case 11: // VFP11 (double)
         if (id == ARM9) break; // ARM11-exclusive
-        core.vfp11s[id].dataOperD(cpopc, cd, cn, cm, cp);
-        return 1;
+        return core.vfp11s[id].dataOperD(cpopc, cd, cn, cm, cp) ? 1 : unhandledInstruction();
     }
 
     // Catch data operations on unhandled/invalid coprocessors
@@ -1304,7 +1290,7 @@ int ArmInterp::cdp(uint32_t opcode) { // CDP Pn,<cpopc>,Cd,Cn,Cm,<cp>
         LOG_CRIT("Data operation on %s ARM9 coprocessor: CP%d\n", pn == 15 ? "unhandled" : "invalid", pn);
     else
         LOG_CRIT("Data operation on %s ARM11 core %d coprocessor: CP%d\n", pn == 15 ? "unhandled" : "invalid", id, pn);
-    return 1;
+    return unhandledInstruction();
 }
 
 int ArmInterp::swpb(uint32_t opcode) { // SWPB Rd,Rm,[Rn]

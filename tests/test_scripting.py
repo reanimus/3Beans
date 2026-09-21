@@ -104,6 +104,35 @@ with tempfile.TemporaryDirectory(prefix='3beans-scripting-') as directory:
         assert (root / '3beans.ini').read_text() == ini, 'Saved configuration changed'
         return result.stdout + result.stderr
 
+    # Exercise the real CLI-to-core path, including policy persistence on reset.
+    trap_script = """
+        local function check_policy()
+            for _, name in ipairs({'ARM9', 'ARM11A'}) do
+                local cpu = emu:getCPU(name)
+                cpu:write32(0x20030000, 0xE1400010)
+                cpu:writeRegister('cpsr', 0xD3)
+                cpu:writeRegister('pc', 0x20030000)
+                assert(cpu:step() == 'step')
+                assert((cpu:readRegister('cpsr') & 31 == 27) == EXPECT[name])
+            end
+        end
+        emu:start(); check_policy()
+        emu:reset(); check_policy()
+        emu:stop(); emu:start(); check_policy()
+    """
+    for options, arm9, arm11 in [([], False, False),
+            (['--trap-unhandled-instructions', 'ARM9'], True, False),
+            (['--trap-unhandled-instructions', 'arm11'], False, True),
+            (['--trap-unhandled-instructions', ' Arm9, ARM11,arm9 '], True, True),
+            (['--trap-unhandled-instructions', 'ARM9', '--trap-unhandled-instructions', 'ARM11'], True, True)]:
+        run('EXPECT = {ARM9 = ' + str(arm9).lower() + ', ARM11A = ' + str(arm11).lower() + '}\n' + trap_script,
+            extra=options)
+    for value in ('', ' ', ',', 'ARM9,', ',ARM11', 'ARM9,,ARM11', 'ARM11A', 'ARM11B', 'DSP', 'ARM 9'):
+        result = subprocess.run([binary, '--trap-unhandled-instructions', value], capture_output=True, text=True)
+        assert result.returncode == 2 and '--trap-unhandled-instructions' in result.stderr, result
+    result = subprocess.run([binary, '--trap-unhandled-instructions'], capture_output=True, text=True)
+    assert result.returncode == 2 and 'Missing value' in result.stderr, result
+
     assert 'integration passed' in run((source / 'integration.lua').read_text(), timeout=60)
     assert png_first_pixel(root / 'red.png') == bytes((255, 0, 0, 255))
     assert png_first_pixel(root / 'green.png') == bytes((0, 255, 0, 255))

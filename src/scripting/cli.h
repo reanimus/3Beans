@@ -7,6 +7,7 @@
 struct LaunchOptions {
     bool headless = false, help = false;
     double timeout = 0;
+    unsigned trapUnhandled = 0;
     std::string configDir;
     std::vector<std::string> scripts;
     std::map<std::string, std::string> paths;

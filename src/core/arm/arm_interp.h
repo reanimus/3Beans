@@ -50,6 +50,8 @@ public:
     void invalidatePc() { pcData = nullptr; }
 
 private:
+    int unhandledInstruction();
+    int undefinedInstruction();
     Core &core;
     CpuId id;
 

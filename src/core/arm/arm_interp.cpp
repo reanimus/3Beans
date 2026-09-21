@@ -339,22 +339,41 @@ int ArmInterp::handleReserved(uint32_t opcode) {
     return unkArm(opcode);
 }
 
+int ArmInterp::undefinedInstruction() {
+    // exception() includes the saved Thumb state when calculating LR_und.
+    *registers[15] -= 4;
+    return exception(0x04);
+}
+
+int ArmInterp::unhandledInstruction() {
+    return (core.bootConfig.trapUnhandled & (id == ARM9 ? TrapArm9 : TrapArm11))
+        ? undefinedInstruction() : 1;
+}
+
 int ArmInterp::unkArm(uint32_t opcode) {
+    // Permanently undefined ARM encoding (UDF #imm16). Keep unimplemented
+    // instructions distinct from architecturally undefined instructions.
+    if ((opcode & 0x0FF000F0) == 0x07F000F0 && (opcode >> 28) != 0xF) {
+        return undefinedInstruction();
+    }
     // Handle an unknown ARM opcode
     if (id == ARM9)
         LOG_CRIT("Unknown ARM9 ARM opcode: 0x%X\n", opcode);
     else
         LOG_CRIT("Unknown ARM11 core %d ARM opcode: 0x%X\n", id, opcode);
-    return 1;
+    return unhandledInstruction();
 }
 
 int ArmInterp::unkThumb(uint16_t opcode) {
+    if ((opcode & 0xFF00) == 0xDE00) { // UDF #imm8
+        return undefinedInstruction();
+    }
     // Handle an unknown THUMB opcode
     if (id == ARM9)
         LOG_CRIT("Unknown ARM9 THUMB opcode: 0x%X\n", opcode);
     else
         LOG_CRIT("Unknown ARM11 core %d THUMB opcode: 0x%X\n", id, opcode);
-    return 1;
+    return unhandledInstruction();
 }
 
 uint32_t ArmInterp::debugReadRegister(const std::string &name) const {

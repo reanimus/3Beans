@@ -37,6 +37,7 @@ class ScriptSession {
     std::function<void()>* context = nullptr;
     std::string cartPath;
     bool headless;
+    unsigned trapUnhandled = 0;
 
     explicit ScriptSession(bool headless = false);
     ~ScriptSession();

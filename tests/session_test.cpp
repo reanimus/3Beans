@@ -16,6 +16,150 @@ static std::string contents(const std::string& path) {
     text << stream.rdbuf();
     return text.str();
 }
+static void testCp15Defaults(ScriptSession& session) {
+    session.start(true);
+    auto& cp15 = session.core->cp15;
+    for (int i = 0; i < MAX_CPUS; ++i) {
+        CpuId id = CpuId(i);
+        check(cp15.readReg(id, 1, 0, 0) == (id == ARM9 ? 0x78U : 0x54078U),
+              "CP15 reset value belongs to the wrong CPU");
+        cp15.writeReg(id, 1, 0, 0, 0);
+        check((cp15.readReg(id, 1, 0, 0) & 0x78) == 0x78, "CP15 lost read-as-one bits");
+    }
+    cp15.writeReg(ARM9, 1, 0, 0, 0x52078);
+    // Read the loader's value through an actual MRC, not just the host accessor.
+    auto& cpu = session.core->arms[ARM9];
+    session.core->memory.write<uint32_t>(ARM9, 0x20030000, 0xEE115F10); // mrc p15,0,r5,c1,c0,0
+    cpu.debugWriteRegister("pc", 0x20030000);
+    check(session.advance(ARM9) == "step" && cpu.debugReadRegister("r5") == 0x52078,
+          "Guest CP15 control readback differs from the FIRM handoff");
+}
+static void testUdf(ScriptSession& session) {
+    for (CpuId id : {ARM9, ARM11A}) for (bool thumb : {false, true})
+    for (bool high : {false, true}) for (bool immediate : {false, true}) {
+        session.start(true);
+        auto& core = *session.core;
+        auto& cpu = core.arms[id];
+        const uint32_t code = 0x20030000, handler = code + 0x100;
+        const uint32_t status = 0xA0000053 | (thumb ? 0x20 : 0); // SVC, FIQ masked, IRQ enabled
+        const uint32_t next = code + (thumb ? 2 : 4);
+        core.cp15.writeReg(id, 1, 0, 0, high ? BIT(13) : 0);
+        if (thumb) {
+            core.memory.write<uint16_t>(id, code, immediate ? 0xDEFF : 0xDE00);
+            core.memory.write<uint16_t>(id, next, 0x202A); // movs r0,#42
+        } else {
+            core.memory.write<uint32_t>(id, code, immediate ? 0xE7F123F4 : 0xE7F000F0);
+            core.memory.write<uint32_t>(id, next, 0xE3A0002A); // mov r0,#42
+        }
+        core.memory.write<uint32_t>(id, handler, 0xE1B0F00E); // movs pc,lr
+        cpu.debugWriteRegister("cpsr", status);
+        cpu.debugWriteRegister("sp", 0x20038000);
+        cpu.debugWriteRegister("lr", 0x20039000);
+        for (int r = 0; r < 13; ++r) cpu.debugWriteRegister("r" + std::to_string(r), 0x12340000 + r);
+        cpu.debugWriteRegister("pc", code);
+        check(session.advance(id) == "step", "UDF did not execute");
+        check(cpu.debugPc() == (high ? 0xFFFF0004U : 4U), "UDF selected the wrong exception vector");
+        check(cpu.debugReadRegister("cpsr") == ((status & ~0x3FU) | 0x9B), "UDF did not enter ARM UND mode with IRQ masked");
+        check(cpu.debugReadRegister("spsr") == status && cpu.debugReadRegister("lr") == next,
+              "UDF saved the wrong CPSR or return address");
+        for (int r = 0; r < 13; ++r)
+            check(cpu.debugReadRegister("r" + std::to_string(r)) == 0x12340000U + r, "UDF corrupted a general register");
+        // The synthetic boot ROM only parks. Execute a return handler in shared
+        // RAM to verify banking, Thumb restoration, and the refilled pipeline.
+        cpu.debugWriteRegister("pc", handler);
+        check(session.advance(id) == "step" && cpu.debugPc() == next && cpu.cpsr == status,
+              "Returning from UDF did not restore execution state");
+        check(cpu.debugReadRegister("sp") == 0x20038000 && cpu.debugReadRegister("lr") == 0x20039000,
+              "UDF corrupted the caller's banked registers");
+        check(session.advance(id) == "step" && cpu.debugReadRegister("r0") == 42,
+              "UDF return skipped the next instruction");
+    }
+    for (CpuId id : {ARM9, ARM11A}) {
+        session.start(true);
+        auto& cpu = session.core->arms[id];
+        session.core->memory.write<uint32_t>(id, 0x20030000, 0x07F000F0); // UDFEQ with Z clear
+        cpu.debugWriteRegister("cpsr", 0xD3);
+        cpu.debugWriteRegister("pc", 0x20030000);
+        check(session.advance(id) == "step" && cpu.debugPc() == 0x20030004 && cpu.cpsr == 0xD3,
+              "A failed ARM condition still raised UDF");
+    }
+}
+static void testUnhandledTraps(ScriptSession& session) {
+    int system = Settings::systemType;
+    Settings::systemType = 2; // Include ARM11 cores C/D, initially powered off.
+    const uint32_t code = 0x20030000, handler = code + 0x100;
+    for (unsigned selection = 0; selection < 4; ++selection) {
+        session.trapUnhandled = selection;
+        session.start(true);
+        auto& core = *session.core;
+        for (int i = 0; i < MAX_CPUS; ++i) core.arms[i].halt(0xFF);
+        core.memory.write<uint32_t>(ARM9, handler, 0xE1B0F00E); // movs pc,lr
+        for (int i = 0; i < MAX_CPUS; ++i) {
+            CpuId id = CpuId(i);
+            auto& cpu = core.arms[id];
+            if (id == ARM11C || id == ARM11D) core.interrupts.writeCfg11MpBootcnt(i, 1);
+            cpu.unhalt(0xFF);
+            bool selected = selection & (id == ARM9 ? TrapArm9 : TrapArm11);
+            core.cp15.writeReg(id, 1, 0, 0, (i & 1) ? BIT(13) : 0);
+            uint32_t vector = (i & 1) ? 0xFFFF0004 : 4;
+            // Generic ARM/Thumb, reserved-condition ARM, all coprocessor dispatch
+            // families, VFP decoding, unconditional UDF, and failed ARM condition.
+            const uint32_t opcodes[] = {
+                0xE1400010, 0xB100, 0xF1400010,
+                0xEE100010, 0xEE000010, 0xEC500000, 0xEC400000,
+                0xED900000, 0xED800000, 0xEE000000,
+                0xEE300A10, 0xEE200A10, 0xEE100B10, 0xEE000B10,
+                0xEC100A00, 0xEC000A00, 0xEC100B00, 0xEC000B00,
+                0xEE900A00, 0xEE900B00, 0xEEF20A10, 0xEEE20A10,
+                0xE7F000F0, 0xDE00, 0x01400010,
+                0xEE070F35 // Known CP15 cache-invalidation stub
+            };
+            for (uint32_t opcode : opcodes) {
+                bool thumb = opcode <= 0xFFFF;
+                bool udf = opcode == 0xE7F000F0 || opcode == 0xDE00;
+                bool trap = udf || (selected && opcode != 0x01400010 && opcode != 0xEE070F35);
+                uint32_t status = 0xA00000D3 | (thumb ? 0x20 : 0);
+                uint32_t next = code + (thumb ? 2 : 4);
+                core.memory.write<uint32_t>(id, code, opcode);
+                if (thumb) core.memory.write<uint16_t>(id, next, 0x202A);
+                else core.memory.write<uint32_t>(id, next, 0xE3A0002A);
+                cpu.debugWriteRegister("cpsr", status);
+                cpu.debugWriteRegister("sp", code + 0x800);
+                cpu.debugWriteRegister("lr", code + 0x900);
+                cpu.debugWriteRegister("r0", 0x1234);
+                cpu.debugWriteRegister("pc", code);
+                std::string reason = session.advance(id);
+                if (reason != "step") throw std::runtime_error("Unhandled instruction did not execute: CPU " +
+                    std::to_string(i) + " opcode " + std::to_string(opcode) + " reason " + reason);
+                if (cpu.debugPc() != (trap ? vector : next))
+                    throw std::runtime_error("Wrong unhandled trap selection: CPU " + std::to_string(i) +
+                        " mask " + std::to_string(selection) + " opcode " + std::to_string(opcode));
+                check(cpu.debugReadRegister("r0") == 0x1234, "Unhandled instruction changed its destination");
+                if (trap) {
+                    check(cpu.cpsr == ((status & ~0x3FU) | 0x9B), "Wrong unhandled exception state");
+                    check(cpu.debugReadRegister("spsr") == status && cpu.debugReadRegister("lr") == next,
+                          "Unhandled exception corrupted SPSR/LR");
+                    cpu.debugWriteRegister("pc", handler);
+                    check(session.advance(id) == "step" && cpu.cpsr == status && cpu.debugPc() == next,
+                          "Unhandled exception return failed");
+                    check(cpu.debugReadRegister("sp") == code + 0x800 && cpu.debugReadRegister("lr") == code + 0x900,
+                          "Unhandled exception corrupted banked registers");
+                } else check(cpu.cpsr == status, "Skipped instruction changed CPSR");
+                check(session.advance(id) == "step" && cpu.debugReadRegister("r0") == 42,
+                      "Instruction following unhandled opcode did not execute");
+            }
+            cpu.halt(0xFF);
+        }
+        session.resetScripts();
+        check(session.trapUnhandled == selection, "Script reset cleared trap policy");
+        session.stop();
+        session.start();
+        check(session.core->bootConfig.trapUnhandled == selection, "Stop/start cleared trap policy");
+    }
+    session.trapUnhandled = 0;
+    Settings::systemType = system;
+    session.start(true);
+}
 static void i2cSend(Core& core, uint8_t data, uint8_t control) {
     core.memory.write<uint8_t>(ARM9, 0x10144000, data);
     core.memory.write<uint8_t>(ARM9, 0x10144001, control);
@@ -216,6 +360,9 @@ int main(int argc, char** argv) {
         session.setPath("nand", dir + "/nand.bin");
         session.setPath("boot9", dir + "/boot9.bin");
         session.setPath("boot11", dir + "/boot11.bin");
+        testCp15Defaults(session);
+        testUdf(session);
+        testUnhandledTraps(session);
         session.start();
         testLcd(*session.core);
         session.start(true);

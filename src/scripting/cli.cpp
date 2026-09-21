@@ -2,14 +2,18 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cmath>
+#include <algorithm>
+#include <cctype>
 #include <stdexcept>
 
 LaunchOptions launchOptions;
 const char* commandHelp() {
     return "Usage: 3beans [--headless] [--script file.lua] [--firm homebrew.firm] [--sd image] [--nand image]\n"
            "              [--boot9 file] [--boot11 file] [--timeout seconds] [--config-dir directory]\n"
+           "              [--trap-unhandled-instructions ARM9,ARM11]\n"
            "Scripts run in order. Headless scripts explicitly start and advance emulation.\n"
            "--firm selects direct homebrew boot; desktop starts it automatically without scripts.\n"
+           "--trap-unhandled-instructions raises undefined exceptions for the selected CPU types (all cores).\n"
            "Boot paths override saved settings for this process only, taking effect on start/reset.\n";
 }
 void LaunchOptions::parse(int argc, char** argv) {
@@ -24,12 +28,29 @@ void LaunchOptions::parse(int argc, char** argv) {
             continue;
         }
         if (arg != "--script" && arg != "--sd" && arg != "--nand" && arg != "--boot9" && arg != "--boot11" &&
-            arg != "--firm" && arg != "--timeout" && arg != "--config-dir")
+            arg != "--trap-unhandled-instructions" && arg != "--firm" && arg != "--timeout" && arg != "--config-dir")
             throw std::runtime_error("Unknown option: " + arg);
         if (++i == argc)
             throw std::runtime_error("Missing value for " + arg);
         std::string value = argv[i];
-        if (arg == "--script")
+        if (arg == "--trap-unhandled-instructions") {
+            size_t start = 0;
+            do {
+                size_t end = value.find(',', start);
+                std::string cpu = value.substr(start, end == std::string::npos ? end : end - start);
+                size_t first = cpu.find_first_not_of(" \t\r\n");
+                if (first == std::string::npos)
+                    throw std::runtime_error("Empty CPU type in " + arg + "; expected ARM9 or ARM11");
+                cpu = cpu.substr(first, cpu.find_last_not_of(" \t\r\n") - first + 1);
+                std::transform(cpu.begin(), cpu.end(), cpu.begin(), [](unsigned char c) { return std::toupper(c); });
+                if (cpu == "ARM9") trapUnhandled |= TrapArm9;
+                else if (cpu == "ARM11") trapUnhandled |= TrapArm11;
+                else throw std::runtime_error("Unknown CPU type in " + arg + ": " + cpu + "; expected ARM9 or ARM11");
+                if (end == std::string::npos) break;
+                start = end + 1;
+            } while (true);
+        }
+        else if (arg == "--script")
             scripts.push_back(ScriptSession::absolutePath(value));
         else if (arg == "--config-dir")
             configDir = ScriptSession::absolutePath(value);
@@ -45,6 +66,7 @@ void LaunchOptions::parse(int argc, char** argv) {
         throw std::runtime_error("--headless requires at least one --script");
 }
 void LaunchOptions::apply(ScriptSession& session) const {
+    session.trapUnhandled = trapUnhandled;
     for (auto& p : paths)
         session.setPath(p.first, p.second);
     if (headless)

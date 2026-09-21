@@ -40,6 +40,28 @@ directory, cartridge saves, and mounted SD/NAND contents retain normal writable 
 module paths are added to `package.path`; filesystem paths remain relative to the process
 working directory.
 
+## Unhandled-instruction diagnostics
+
+`--trap-unhandled-instructions ARM9,ARM11` makes unhandled instructions raise the
+selected CPU types' undefined-instruction exceptions. Either type can be selected
+alone; `ARM11` includes every ARM11 core, including cores started later. Names are
+case-insensitive, and repeated options combine their selections. Individual core
+names and empty list entries are rejected.
+
+This applies to unhandled ARM/Thumb encodings and coprocessor/VFP instruction
+decodes. It can also trap instructions valid on hardware that 3Beans has not
+implemented. Failed ARM conditions still skip execution. Supported stubs, unknown
+CP15 register accesses, and DSP instructions keep their existing behavior. Explicit
+ARM/Thumb `UDF` instructions always trap, with or without this option.
+
+The default remains logging and skipping other unhandled instructions. The option
+works in desktop and headless modes, survives emulator and scripting resets, and
+is never saved to `3beans.ini`.
+
+```sh
+3beans --firm homebrew.firm --trap-unhandled-instructions ARM9,ARM11
+```
+
 ## Temporary boot paths
 
 CLI options `--sd`, `--nand`, `--boot9`, `--boot11`, and `--firm` set session overrides before scripts
@@ -135,6 +157,12 @@ This is a homebrew handoff, with these conventions:
   skips boot-ROM execution and does not reproduce its AES key setup, OTP caches, or the
   entire hardware state left by boot9strap. NAND decryption and payloads relying on that
   state may require normal boot instead. This does not add Horizon or GBA-mode support.
+
+ARM and Thumb `UDF` instructions enter the undefined-instruction exception on ARM9
+and ARM11, preserving the saved status and return address. Other unimplemented
+instructions may still be logged and skipped. MPU/MMU permission and translation
+fault exceptions are not implemented; an unmapped or protected memory access is
+not a reliable way to test a guest abort handler.
 
 The ABI follows [boot9strap's chainloader](https://github.com/SciresM/boot9strap/blob/934e10092a9caab0dbc83038449878862b7fc7f7/stage2/arm9/source/chainloader.c)
 and [entry handoff](https://github.com/SciresM/boot9strap/blob/934e10092a9caab0dbc83038449878862b7fc7f7/stage2/arm9/source/chainloader_entry.s).

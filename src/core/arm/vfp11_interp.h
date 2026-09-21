@@ -29,23 +29,24 @@ public:
     Vfp11Interp(Core &core, CpuId id): core(core), id(id) {}
     void reset();
 
-    void readSingleS(uint8_t cpopc, uint32_t *rd, uint8_t cn, uint8_t cm, uint8_t cp);
-    void readSingleD(uint8_t cpopc, uint32_t *rd, uint8_t cn, uint8_t cm, uint8_t cp);
-    void writeSingleS(uint8_t cpopc, uint32_t rd, uint8_t cn, uint8_t cm, uint8_t cp);
-    void writeSingleD(uint8_t cpopc, uint32_t rd, uint8_t cn, uint8_t cm, uint8_t cp);
+    // False means an unhandled encoding; callers apply the diagnostic trap policy.
+    bool readSingleS(uint8_t cpopc, uint32_t *rd, uint8_t cn, uint8_t cm, uint8_t cp);
+    bool readSingleD(uint8_t cpopc, uint32_t *rd, uint8_t cn, uint8_t cm, uint8_t cp);
+    bool writeSingleS(uint8_t cpopc, uint32_t rd, uint8_t cn, uint8_t cm, uint8_t cp);
+    bool writeSingleD(uint8_t cpopc, uint32_t rd, uint8_t cn, uint8_t cm, uint8_t cp);
 
-    void readDoubleS(uint8_t cpopc, uint32_t *rd, uint32_t *rn, uint8_t cm);
-    void readDoubleD(uint8_t cpopc, uint32_t *rd, uint32_t *rn, uint8_t cm);
-    void writeDoubleS(uint8_t cpopc, uint32_t rd, uint32_t rn, uint8_t cm);
-    void writeDoubleD(uint8_t cpopc, uint32_t rd, uint32_t rn, uint8_t cm);
+    bool readDoubleS(uint8_t cpopc, uint32_t *rd, uint32_t *rn, uint8_t cm);
+    bool readDoubleD(uint8_t cpopc, uint32_t *rd, uint32_t *rn, uint8_t cm);
+    bool writeDoubleS(uint8_t cpopc, uint32_t rd, uint32_t rn, uint8_t cm);
+    bool writeDoubleD(uint8_t cpopc, uint32_t rd, uint32_t rn, uint8_t cm);
 
-    void loadMemoryS(uint8_t cpopc, uint8_t cd, uint32_t *rn, uint8_t ofs);
-    void loadMemoryD(uint8_t cpopc, uint8_t cd, uint32_t *rn, uint8_t ofs);
-    void storeMemoryS(uint8_t cpopc, uint8_t cd, uint32_t *rn, uint8_t ofs);
-    void storeMemoryD(uint8_t cpopc, uint8_t cd, uint32_t *rn, uint8_t ofs);
+    bool loadMemoryS(uint8_t cpopc, uint8_t cd, uint32_t *rn, uint8_t ofs);
+    bool loadMemoryD(uint8_t cpopc, uint8_t cd, uint32_t *rn, uint8_t ofs);
+    bool storeMemoryS(uint8_t cpopc, uint8_t cd, uint32_t *rn, uint8_t ofs);
+    bool storeMemoryD(uint8_t cpopc, uint8_t cd, uint32_t *rn, uint8_t ofs);
 
-    void dataOperS(uint8_t cpopc, uint8_t cd, uint8_t cn, uint8_t cm, uint8_t cp);
-    void dataOperD(uint8_t cpopc, uint8_t cd, uint8_t cn, uint8_t cm, uint8_t cp);
+    bool dataOperS(uint8_t cpopc, uint8_t cd, uint8_t cn, uint8_t cm, uint8_t cp);
+    bool dataOperD(uint8_t cpopc, uint8_t cd, uint8_t cn, uint8_t cm, uint8_t cp);
 
 private:
     Core &core;
@@ -67,9 +68,9 @@ private:
     bool checkEnable();
 
     void fmrs(uint32_t *rd, uint8_t sn);
-    void fmrx(uint32_t *rd, uint8_t sys);
+    bool fmrx(uint32_t *rd, uint8_t sys);
     void fmsr(uint8_t sn, uint32_t rd);
-    void fmxr(uint8_t sys, uint32_t rd);
+    bool fmxr(uint8_t sys, uint32_t rd);
 
     void fldsP(uint8_t fd, uint32_t rn, uint8_t ofs);
     void fldsM(uint8_t fd, uint32_t rn, uint8_t ofs);

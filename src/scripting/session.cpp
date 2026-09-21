@@ -187,6 +187,7 @@ void ScriptSession::start(bool reset) {
     config.boot9 = p["boot9"];
     config.boot11 = p["boot11"];
     if (!p["firm"].empty()) config.firm = std::make_shared<FirmImage>(p["firm"]);
+    config.trapUnhandled = trapUnhandled;
     config.headless = headless;
     config.forceSoftware = headless || !context;
     config.audioPacing = !headless;

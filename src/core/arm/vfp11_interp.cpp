@@ -30,245 +30,249 @@ void Vfp11Interp::reset() {
     vecStride = false;
 }
 
-void Vfp11Interp::readSingleS(uint8_t cpopc, uint32_t *rd, uint8_t cn, uint8_t cm, uint8_t cp) {
+bool Vfp11Interp::readSingleS(uint8_t cpopc, uint32_t *rd, uint8_t cn, uint8_t cm, uint8_t cp) {
     // Execute a VFP10 single read instruction
     uint8_t sn = (cn << 1) | (cp >> 2);
     switch (cpopc) {
-        case 0x0: return fmrs(rd, sn);
+        case 0x0: return (fmrs(rd, sn), true);
         case 0x7: return fmrx(rd, sn);
 
     default:
         // Catch unknown VFP10 single read opcode bits
         LOG_CRIT("Unknown ARM11 core %d VFP10 single read opcode bits: 0x%X\n", id, cpopc);
-        return;
+        return false;
     }
 }
 
-void Vfp11Interp::readSingleD(uint8_t cpopc, uint32_t *rd, uint8_t cn, uint8_t cm, uint8_t cp) {
+bool Vfp11Interp::readSingleD(uint8_t cpopc, uint32_t *rd, uint8_t cn, uint8_t cm, uint8_t cp) {
     // Execute a VFP11 single read instruction
     switch (cpopc) {
     default:
         // Catch unknown VFP11 single read opcode bits
         LOG_CRIT("Unknown ARM11 core %d VFP11 single read opcode bits: 0x%X\n", id, cpopc);
-        return;
+        return false;
     }
 }
 
-void Vfp11Interp::writeSingleS(uint8_t cpopc, uint32_t rd, uint8_t cn, uint8_t cm, uint8_t cp) {
+bool Vfp11Interp::writeSingleS(uint8_t cpopc, uint32_t rd, uint8_t cn, uint8_t cm, uint8_t cp) {
     // Execute a VFP10 single write instruction
     uint8_t sn = (cn << 1) | (cp >> 2);
     switch (cpopc) {
-        case 0x0: return fmsr(sn, rd);
+        case 0x0: return (fmsr(sn, rd), true);
         case 0x7: return fmxr(sn, rd);
 
     default:
         // Catch unknown VFP10 single write opcode bits
         LOG_CRIT("Unknown ARM11 core %d VFP10 single write opcode bits: 0x%X\n", id, cpopc);
-        return;
+        return false;
     }
 }
 
-void Vfp11Interp::writeSingleD(uint8_t cpopc, uint32_t rd, uint8_t cn, uint8_t cm, uint8_t cp) {
+bool Vfp11Interp::writeSingleD(uint8_t cpopc, uint32_t rd, uint8_t cn, uint8_t cm, uint8_t cp) {
     // Execute a VFP11 single write instruction
     switch (cpopc) {
     default:
         // Catch unknown VFP11 single write opcode bits
         LOG_CRIT("Unknown ARM11 core %d VFP11 single write opcode bits: 0x%X\n", id, cpopc);
-        return;
+        return false;
     }
 }
 
-void Vfp11Interp::readDoubleS(uint8_t cpopc, uint32_t *rd, uint32_t *rn, uint8_t cm) { // FMRRS Rd,Rn,Sm
+bool Vfp11Interp::readDoubleS(uint8_t cpopc, uint32_t *rd, uint32_t *rn, uint8_t cm) { // FMRRS Rd,Rn,Sm
     // Read from two single registers if enabled
-    if (!checkEnable()) return;
+    if (!checkEnable()) return true;
     uint8_t fm = (cm << 1) | ((cpopc >> 1) & 0x1);
     *rd = regs.u32[(fm + 0) & 0x1F];
     *rn = regs.u32[(fm + 1) & 0x1F];
+    return true;
 }
 
-void Vfp11Interp::readDoubleD(uint8_t cpopc, uint32_t *rd, uint32_t *rn, uint8_t cm) { // FMRRD Rd,Rn,Dm
+bool Vfp11Interp::readDoubleD(uint8_t cpopc, uint32_t *rd, uint32_t *rn, uint8_t cm) { // FMRRD Rd,Rn,Dm
     // Read from a double register if enabled
-    if (!checkEnable()) return;
+    if (!checkEnable()) return true;
     *rd = regs.u32[(cm << 1) + 0];
     *rn = regs.u32[(cm << 1) + 1];
+    return true;
 }
 
-void Vfp11Interp::writeDoubleS(uint8_t cpopc, uint32_t rd, uint32_t rn, uint8_t cm) { // FMSRR Sm,Rd,Rn
+bool Vfp11Interp::writeDoubleS(uint8_t cpopc, uint32_t rd, uint32_t rn, uint8_t cm) { // FMSRR Sm,Rd,Rn
     // Write to two single registers if enabled
-    if (!checkEnable()) return;
+    if (!checkEnable()) return true;
     uint8_t fm = (cm << 1) | ((cpopc >> 1) & 0x1);
     regs.u32[(fm + 0) & 0x1F] = rd;
     regs.u32[(fm + 1) & 0x1F] = rn;
+    return true;
 }
 
-void Vfp11Interp::writeDoubleD(uint8_t cpopc, uint32_t rd, uint32_t rn, uint8_t cm) { // FMDRR Dm,Rd,Rn
+bool Vfp11Interp::writeDoubleD(uint8_t cpopc, uint32_t rd, uint32_t rn, uint8_t cm) { // FMDRR Dm,Rd,Rn
     // Write to a double register if enabled
-    if (!checkEnable()) return;
+    if (!checkEnable()) return true;
     regs.u32[(cm << 1) + 0] = rd;
     regs.u32[(cm << 1) + 1] = rn;
+    return true;
 }
 
-void Vfp11Interp::loadMemoryS(uint8_t cpopc, uint8_t cd, uint32_t *rn, uint8_t ofs) {
+bool Vfp11Interp::loadMemoryS(uint8_t cpopc, uint8_t cd, uint32_t *rn, uint8_t ofs) {
     // Execute a VFP10 memory load instruction
     uint8_t fd = (cd << 1) | ((cpopc >> 1) & 0x1);
     switch (uint8_t puw = ((cpopc >> 1) & 0x6) | (cpopc & 0x1)) {
-        case 0x2: return fldmia(fd, *rn, ofs);
-        case 0x3: return fldmiaW(fd, rn, ofs);
-        case 0x4: return fldsM(fd, *rn, ofs);
-        case 0x5: return fldmdbW(fd, rn, ofs);
-        case 0x6: return fldsP(fd, *rn, ofs);
+        case 0x2: return (fldmia(fd, *rn, ofs), true);
+        case 0x3: return (fldmiaW(fd, rn, ofs), true);
+        case 0x4: return (fldsM(fd, *rn, ofs), true);
+        case 0x5: return (fldmdbW(fd, rn, ofs), true);
+        case 0x6: return (fldsP(fd, *rn, ofs), true);
 
     default:
         // Catch unknown VFP10 memory load opcode bits
         LOG_CRIT("Unknown ARM11 core %d VFP10 memory load opcode bits: 0x%X\n", id, puw);
-        return;
+        return false;
     }
 }
 
-void Vfp11Interp::loadMemoryD(uint8_t cpopc, uint8_t cd, uint32_t *rn, uint8_t ofs) {
+bool Vfp11Interp::loadMemoryD(uint8_t cpopc, uint8_t cd, uint32_t *rn, uint8_t ofs) {
     // Execute a VFP11 memory load instruction
     uint8_t fd = (cd << 1) | ((cpopc >> 1) & 0x1);
     switch (uint8_t puw = ((cpopc >> 1) & 0x6) | (cpopc & 0x1)) {
-        case 0x2: return fldmia(fd, *rn, ofs);
-        case 0x3: return fldmiaW(fd, rn, ofs);
-        case 0x4: return flddM(fd, *rn, ofs);
-        case 0x5: return fldmdbW(fd, rn, ofs);
-        case 0x6: return flddP(fd, *rn, ofs);
+        case 0x2: return (fldmia(fd, *rn, ofs), true);
+        case 0x3: return (fldmiaW(fd, rn, ofs), true);
+        case 0x4: return (flddM(fd, *rn, ofs), true);
+        case 0x5: return (fldmdbW(fd, rn, ofs), true);
+        case 0x6: return (flddP(fd, *rn, ofs), true);
 
     default:
         // Catch unknown VFP11 memory load opcode bits
         LOG_CRIT("Unknown ARM11 core %d VFP11 memory load opcode bits: 0x%X\n", id, puw);
-        return;
+        return false;
     }
 }
 
-void Vfp11Interp::storeMemoryS(uint8_t cpopc, uint8_t cd, uint32_t *rn, uint8_t ofs) {
+bool Vfp11Interp::storeMemoryS(uint8_t cpopc, uint8_t cd, uint32_t *rn, uint8_t ofs) {
     // Execute a VFP10 memory store instruction
     uint8_t fd = (cd << 1) | ((cpopc >> 1) & 0x1);
     switch (uint8_t puw = ((cpopc >> 1) & 0x6) | (cpopc & 0x1)) {
-        case 0x2: return fstmia(fd, *rn, ofs);
-        case 0x3: return fstmiaW(fd, rn, ofs);
-        case 0x4: return fstsM(fd, *rn, ofs);
-        case 0x5: return fstmdbW(fd, rn, ofs);
-        case 0x6: return fstsP(fd, *rn, ofs);
+        case 0x2: return (fstmia(fd, *rn, ofs), true);
+        case 0x3: return (fstmiaW(fd, rn, ofs), true);
+        case 0x4: return (fstsM(fd, *rn, ofs), true);
+        case 0x5: return (fstmdbW(fd, rn, ofs), true);
+        case 0x6: return (fstsP(fd, *rn, ofs), true);
 
     default:
         // Catch unknown VFP10 memory store opcode bits
         LOG_CRIT("Unknown ARM11 core %d VFP10 memory store opcode bits: 0x%X\n", id, puw);
-        return;
+        return false;
     }
 }
 
-void Vfp11Interp::storeMemoryD(uint8_t cpopc, uint8_t cd, uint32_t *rn, uint8_t ofs) {
+bool Vfp11Interp::storeMemoryD(uint8_t cpopc, uint8_t cd, uint32_t *rn, uint8_t ofs) {
     // Execute a VFP11 memory store instruction
     uint8_t fd = (cd << 1) | ((cpopc >> 1) & 0x1);
     switch (uint8_t puw = ((cpopc >> 1) & 0x6) | (cpopc & 0x1)) {
-        case 0x2: return fstmia(fd, *rn, ofs);
-        case 0x3: return fstmiaW(fd, rn, ofs);
-        case 0x4: return fstdM(fd, *rn, ofs);
-        case 0x5: return fstmdbW(fd, rn, ofs);
-        case 0x6: return fstdP(fd, *rn, ofs);
+        case 0x2: return (fstmia(fd, *rn, ofs), true);
+        case 0x3: return (fstmiaW(fd, rn, ofs), true);
+        case 0x4: return (fstdM(fd, *rn, ofs), true);
+        case 0x5: return (fstmdbW(fd, rn, ofs), true);
+        case 0x6: return (fstdP(fd, *rn, ofs), true);
 
     default:
         // Catch unknown VFP11 memory store opcode bits
         LOG_CRIT("Unknown ARM11 core %d VFP11 memory store opcode bits: 0x%X\n", id, puw);
-        return;
+        return false;
     }
 }
 
-void Vfp11Interp::dataOperS(uint8_t cpopc, uint8_t cd, uint8_t cn, uint8_t cm, uint8_t cp) {
+bool Vfp11Interp::dataOperS(uint8_t cpopc, uint8_t cd, uint8_t cn, uint8_t cm, uint8_t cp) {
     // Execute a VFP10 data operation instruction
     uint8_t fd = (cd << 1) | ((cpopc >> 2) & 0x1);
     uint8_t fn = (cn << 1) | ((cp >> 2) & 0x1);
     uint8_t fm = (cm << 1) | ((cp >> 0) & 0x1);
     switch (uint8_t pqrs = (cpopc & 0x8) | ((cpopc << 1) & 0x6) | ((cp >> 1) & 0x1)) {
-        case 0x0: return fmacs(fd, fn, fm);
-        case 0x1: return fnmacs(fd, fn, fm);
-        case 0x2: return fmscs(fd, fn, fm);
-        case 0x3: return fnmscs(fd, fn, fm);
-        case 0x4: return fmuls(fd, fn, fm);
-        case 0x5: return fnmuls(fd, fn, fm);
-        case 0x6: return fadds(fd, fn, fm);
-        case 0x7: return fsubs(fd, fn, fm);
-        case 0x8: return fdivs(fd, fn, fm);
+        case 0x0: return (fmacs(fd, fn, fm), true);
+        case 0x1: return (fnmacs(fd, fn, fm), true);
+        case 0x2: return (fmscs(fd, fn, fm), true);
+        case 0x3: return (fnmscs(fd, fn, fm), true);
+        case 0x4: return (fmuls(fd, fn, fm), true);
+        case 0x5: return (fnmuls(fd, fn, fm), true);
+        case 0x6: return (fadds(fd, fn, fm), true);
+        case 0x7: return (fsubs(fd, fn, fm), true);
+        case 0x8: return (fdivs(fd, fn, fm), true);
 
     case 0xF:
         // Execute a VFP10 data operation extension instruction
         switch (uint8_t ext = (cn << 1) | (cp >> 2)) {
-            case 0x00: return fcpys(fd, fm);
-            case 0x01: return fabss(fd, fm);
-            case 0x02: return fnegs(fd, fm);
-            case 0x03: return fsqrts(fd, fm);
-            case 0x08: return fcmps(fd, fm);
-            case 0x09: return fcmps(fd, fm); // TODO: E-variant
-            case 0x0A: return fcmpzs(fd, fm);
-            case 0x0B: return fcmpzs(fd, fm); // TODO: E-variant
-            case 0x0F: return fcvtds(fd, fm);
-            case 0x10: return fuitos(fd, fm);
-            case 0x11: return fsitos(fd, fm);
-            case 0x18: return ftouis(fd, fm);
-            case 0x19: return ftouis(fd, fm); // TODO: Z-variant
-            case 0x1A: return ftosis(fd, fm);
-            case 0x1B: return ftosis(fd, fm); // TODO: Z-variant
+            case 0x00: return (fcpys(fd, fm), true);
+            case 0x01: return (fabss(fd, fm), true);
+            case 0x02: return (fnegs(fd, fm), true);
+            case 0x03: return (fsqrts(fd, fm), true);
+            case 0x08: return (fcmps(fd, fm), true);
+            case 0x09: return (fcmps(fd, fm), true); // TODO: E-variant
+            case 0x0A: return (fcmpzs(fd, fm), true);
+            case 0x0B: return (fcmpzs(fd, fm), true); // TODO: E-variant
+            case 0x0F: return (fcvtds(fd, fm), true);
+            case 0x10: return (fuitos(fd, fm), true);
+            case 0x11: return (fsitos(fd, fm), true);
+            case 0x18: return (ftouis(fd, fm), true);
+            case 0x19: return (ftouis(fd, fm), true); // TODO: Z-variant
+            case 0x1A: return (ftosis(fd, fm), true);
+            case 0x1B: return (ftosis(fd, fm), true); // TODO: Z-variant
 
         default:
             // Catch unknown VFP10 data operation extension bits
             LOG_CRIT("Unknown ARM11 core %d VFP10 data operation extension bits: 0x%X\n", id, ext);
-            return;
+            return false;
         }
 
     default:
         // Catch unknown VFP10 data operation opcode bits
         LOG_CRIT("Unknown ARM11 core %d VFP10 data operation opcode bits: 0x%X\n", id, pqrs);
-        return;
+        return false;
     }
 }
 
-void Vfp11Interp::dataOperD(uint8_t cpopc, uint8_t cd, uint8_t cn, uint8_t cm, uint8_t cp) {
+bool Vfp11Interp::dataOperD(uint8_t cpopc, uint8_t cd, uint8_t cn, uint8_t cm, uint8_t cp) {
     // Execute a VFP11 data operation instruction
     uint8_t fd = (cd << 1) | ((cpopc >> 2) & 0x1);
     uint8_t fn = (cn << 1) | ((cp >> 2) & 0x1);
     uint8_t fm = (cm << 1) | ((cp >> 0) & 0x1);
     switch (uint8_t pqrs = (cpopc & 0x8) | ((cpopc << 1) & 0x6) | ((cp >> 1) & 0x1)) {
-        case 0x0: return fmacd(fd, fn, fm);
-        case 0x1: return fnmacd(fd, fn, fm);
-        case 0x2: return fmscd(fd, fn, fm);
-        case 0x3: return fnmscd(fd, fn, fm);
-        case 0x4: return fmuld(fd, fn, fm);
-        case 0x5: return fnmuld(fd, fn, fm);
-        case 0x6: return faddd(fd, fn, fm);
-        case 0x7: return fsubd(fd, fn, fm);
-        case 0x8: return fdivd(fd, fn, fm);
+        case 0x0: return (fmacd(fd, fn, fm), true);
+        case 0x1: return (fnmacd(fd, fn, fm), true);
+        case 0x2: return (fmscd(fd, fn, fm), true);
+        case 0x3: return (fnmscd(fd, fn, fm), true);
+        case 0x4: return (fmuld(fd, fn, fm), true);
+        case 0x5: return (fnmuld(fd, fn, fm), true);
+        case 0x6: return (faddd(fd, fn, fm), true);
+        case 0x7: return (fsubd(fd, fn, fm), true);
+        case 0x8: return (fdivd(fd, fn, fm), true);
 
     case 0xF:
         // Execute a VFP11 data operation extension instruction
         switch (uint8_t ext = (cn << 1) | (cp >> 2)) {
-            case 0x00: return fcpyd(fd, fm);
-            case 0x01: return fabsd(fd, fm);
-            case 0x02: return fnegd(fd, fm);
-            case 0x03: return fsqrtd(fd, fm);
-            case 0x08: return fcmpd(fd, fm);
-            case 0x09: return fcmpd(fd, fm); // TODO: E-variant
-            case 0x0A: return fcmpzd(fd, fm);
-            case 0x0B: return fcmpzd(fd, fm); // TODO: E-variant
-            case 0x0F: return fcvtsd(fd, fm);
-            case 0x10: return fuitod(fd, fm);
-            case 0x11: return fsitod(fd, fm);
-            case 0x18: return ftouid(fd, fm);
-            case 0x19: return ftouid(fd, fm); // TODO: Z-variant
-            case 0x1A: return ftosid(fd, fm);
-            case 0x1B: return ftosid(fd, fm); // TODO: Z-variant
+            case 0x00: return (fcpyd(fd, fm), true);
+            case 0x01: return (fabsd(fd, fm), true);
+            case 0x02: return (fnegd(fd, fm), true);
+            case 0x03: return (fsqrtd(fd, fm), true);
+            case 0x08: return (fcmpd(fd, fm), true);
+            case 0x09: return (fcmpd(fd, fm), true); // TODO: E-variant
+            case 0x0A: return (fcmpzd(fd, fm), true);
+            case 0x0B: return (fcmpzd(fd, fm), true); // TODO: E-variant
+            case 0x0F: return (fcvtsd(fd, fm), true);
+            case 0x10: return (fuitod(fd, fm), true);
+            case 0x11: return (fsitod(fd, fm), true);
+            case 0x18: return (ftouid(fd, fm), true);
+            case 0x19: return (ftouid(fd, fm), true); // TODO: Z-variant
+            case 0x1A: return (ftosid(fd, fm), true);
+            case 0x1B: return (ftosid(fd, fm), true); // TODO: Z-variant
 
         default:
             // Catch unknown VFP11 data operation extension bits
             LOG_CRIT("Unknown ARM11 core %d VFP11 data operation extension bits: 0x%X\n", id, ext);
-            return;
+            return false;
         }
 
     default:
         // Catch unknown VFP11 data operation opcode bits
         LOG_CRIT("Unknown ARM11 core %d VFP11 data operation opcode bits: 0x%X\n", id, pqrs);
-        return;
+        return false;
     }
 }
 
@@ -286,26 +290,26 @@ void Vfp11Interp::fmrs(uint32_t *rd, uint8_t sn) { // FMRS Rd,Sn
     *rd = regs.u32[sn];
 }
 
-void Vfp11Interp::fmrx(uint32_t *rd, uint8_t sys) { // FMRX Rd,sys
+bool Vfp11Interp::fmrx(uint32_t *rd, uint8_t sys) { // FMRX Rd,sys
     // Read from a VFP system register
     // TODO: enforce access permissions
     switch (sys) {
-        case 0x00: *rd = 0x410120B4; return; // FPSID
-        case 0x10: *rd = fpexc; return; // FPEXC
+        case 0x00: *rd = 0x410120B4; return true; // FPSID
+        case 0x10: *rd = fpexc; return true; // FPEXC
 
     case 0x02: // FPSCR
         // Read from FPSCR if enabled, or move VFP flags to ARM for FMSTAT
-        if (!checkEnable()) return;
+        if (!checkEnable()) return true;
         if (rd == core.arms[id].registers[15]) // FMSTAT
             core.arms[id].cpsr = (core.arms[id].cpsr & ~0xF0000000) | (fpscr & 0xF0000000);
         else
             *rd = fpscr;
-        return;
+        return true;
 
     default:
         // Catch unknown VFP system register reads
         LOG_CRIT("Unknown read from ARM11 core %d VFP system register: 0x%X\n", id, sys);
-        return;
+        return false;
     }
 }
 
@@ -315,25 +319,25 @@ void Vfp11Interp::fmsr(uint8_t sn, uint32_t rd) { // FMSR Sn,Rd
     regs.u32[sn] = rd;
 }
 
-void Vfp11Interp::fmxr(uint8_t sys, uint32_t rd) { // FMXR sys,Rd
+bool Vfp11Interp::fmxr(uint8_t sys, uint32_t rd) { // FMXR sys,Rd
     // Write to a VFP system register
     // TODO: enforce access permissions
     switch (sys) {
-        case 0x10: fpexc = rd; return; // FPEXC
+        case 0x10: fpexc = rd; return true; // FPEXC
 
     case 0x02: // FPSCR
         // Write to the FPSCR register if enabled
         // TODO: handle different modes and traps/exceptions
-        if (!checkEnable()) return;
+        if (!checkEnable()) return true;
         fpscr = rd;
         vecLength = ((fpscr >> 16) & 0x7) + 1;
         vecStride = (fpscr & BIT(21));
-        return;
+        return true;
 
     default:
         // Catch unknown VFP system register writes
         LOG_CRIT("Unknown write to ARM11 core %d VFP system register: 0x%X\n", id, sys);
-        return;
+        return false;
     }
 }
 
