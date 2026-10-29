@@ -80,8 +80,9 @@ public:
     template <typename T> T read(CpuId id, uint32_t address, bool forceUser = false);
     template <typename T> void write(CpuId id, uint32_t address, T value, bool forceUser = false);
 
-    uint32_t readReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp);
-    void writeReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp, uint32_t value);
+    uint32_t readReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp, uint8_t opcode1 = 0);
+    void writeReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp, uint32_t value, uint8_t opcode1 = 0);
+    void advancePmu(CpuId id, unsigned cycles);
 
 private:
     friend class Core;
@@ -90,6 +91,11 @@ private:
     template <typename T> T readImpl(CpuId id, uint32_t address, bool forceUser, bool instruction = false);
     template <typename T> void writeImpl(CpuId id, uint32_t address, T value, bool forceUser);
     Core &core;
+
+    struct Pmu {
+        uint32_t control = 0, counter[3] = {}; // CCNT, PMN0, PMN1.
+        unsigned divider = 0, enableDelay = 0;
+    } pmu[4];
 
     struct CacheLine {
         uint8_t valid = 0, dirty = 0, stale = 0, coherent = 0;

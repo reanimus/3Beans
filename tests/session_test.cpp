@@ -12321,6 +12321,75 @@ static void testLegacyCapture(ScriptSession& session) {
     session.start(true);
 }
 
+static void testArm11CycleCounter(ScriptSession& session) {
+    session.start(true);
+    auto &core = *session.core; auto &cp = core.cp15; auto &mem = core.memory;
+    constexpr uint32_t code = 0x20030000;
+    for (auto &cpu : core.arms) cpu.halt(0xFF);
+    for (CpuId id : {ARM11A, ARM11B}) cp.writeReg(id, 1, 0, 0, 0);
+    auto step = [&](CpuId id, uint32_t opcode, uint32_t value = 0) {
+        for (auto &cpu : core.arms) cpu.halt(0xFF);
+        auto &cpu = core.arms[id]; cpu.unhalt(0xFF);
+        mem.write<uint32_t>(id, code, opcode); mem.write<uint32_t>(id, code + 4, 0xEAFFFFFE);
+        cpu.debugWriteRegister("cpsr", 0xD3); cpu.debugWriteRegister("r0", value);
+        cpu.debugWriteRegister("pc", code);
+        check(session.advance(id) == "step" && cpu.debugPc() == code + 4, "PMU instruction failed to step");
+        return cpu.debugReadRegister("r1");
+    };
+    auto nops = [&](CpuId id, unsigned count) { while (count--) step(id, 0xE1A00000); };
+    auto read = [&](CpuId id, unsigned reg) { return cp.readReg(id, 15, 12, reg); };
+    auto write = [&](CpuId id, unsigned reg, uint32_t value) { cp.writeReg(id, 15, 12, reg, value); };
+    step(ARM11A, 0xEE0F0F3C, 123); // MCR CCNT while disabled.
+    nops(ARM11A, 8);
+    check(read(ARM11A, 1) == 123, "Disabled CCNT advanced");
+    write(ARM11A, 0, 5); // Enable/reset; documented three-clock enable delay.
+    nops(ARM11A, 3); check(read(ARM11A, 1) == 0, "PMU enable delay missing");
+    nops(ARM11A, 4); check(read(ARM11A, 1) == 4, "CCNT does not count CPU clocks");
+    check(step(ARM11A, 0xEE1F1F3C) == 4 && read(ARM11A, 1) == 5,
+          "Guest MRC did not observe the advancing CCNT");
+    check(step(ARM11A, 0xEE3F1F3C) == 0, "Opcode1 bank aliased the PMU");
+    write(ARM11B, 0, 5); nops(ARM11A, 4);
+    check(read(ARM11B, 1) == 0, "Another CPU advanced a halted core's CCNT");
+    nops(ARM11B, 4); check(read(ARM11B, 1) == 1, "Per-core CCNT did not advance independently");
+
+    write(ARM11A, 0, 0); write(ARM11A, 0, 0x0FF0000F); // Cycles in PMN0; CCNT /64.
+    nops(ARM11A, 3); nops(ARM11A, 63);
+    check(read(ARM11A, 1) == 0 && read(ARM11A, 2) == 63, "CCNT divider affected event counting");
+    nops(ARM11A, 1);
+    check(read(ARM11A, 1) == 1 && read(ARM11A, 2) == 64, "CCNT /64 lost its phase");
+    write(ARM11A, 0, 0x0FF00001);
+    write(ARM11A, 1, 0xFFFFFFFE); write(ARM11A, 2, 0xFFFFFFFF); nops(ARM11A, 3);
+    check(read(ARM11A, 1) == 1 && read(ARM11A, 2) == 2 && (read(ARM11A, 0) & 0x700) == 0x500,
+          "PMU wraparound/overflow flags incorrect");
+    write(ARM11A, 0, 0x0FF00401);
+    check((read(ARM11A, 0) & 0x700) == 0x100, "PMNC W1C cleared another overflow flag");
+    write(ARM11A, 0, 0x0FF00101);
+    check(!(read(ARM11A, 0) & 0x700), "PMNC W1C did not clear overflow");
+    write(ARM11A, 3, 0x12345678); write(ARM11A, 0, 2);
+    check(read(ARM11A, 1) == 1 && !read(ARM11A, 2) && !read(ARM11A, 3), "PMNC.P reset CCNT or retained PMNs");
+    write(ARM11A, 2, 99); write(ARM11A, 0, 4);
+    check(!read(ARM11A, 1) && read(ARM11A, 2) == 99 && !(read(ARM11A, 0) & 6), "PMNC.C/P reset/readback incorrect");
+    write(ARM11A, 0, UINT32_MAX);
+    check(read(ARM11A, 0) == 0x0FFFF079, "PMNC reserved bits or W1C mask incorrect");
+
+    write(ARM11A, 0, 0); write(ARM11A, 0, 5); nops(ARM11A, 4);
+    step(ARM11A, 0xE320F003); // WFI standby excludes elapsed master clocks.
+    uint32_t before = read(ARM11A, 1); core.runFrame();
+    check(read(ARM11A, 1) == before, "CCNT counted WFI standby clocks");
+
+    // A real guest polling delay, like svcSleepThread, must terminate without
+    // a host clock, forced register value or watchdog interruption.
+    const uint32_t program[] = {0xEE1F1F3C,0xEE1F2F3C,0xE0422001,0xE3520C02,
+                                0x3AFFFFFB,0xE3A03001,0xE320F003,0xEAFFFFFE};
+    for (unsigned i = 0; i < 8; ++i) mem.write<uint32_t>(ARM11A, code + i * 4, program[i]);
+    auto &cpu = core.arms[ARM11A]; cpu.unhalt(0xFF);
+    cpu.debugWriteRegister("r3", 0); cpu.debugWriteRegister("pc", code);
+    core.runFrame();
+    check(cpu.debugReadRegister("r3") == 1 && (cpu.halted & 1), "Guest CCNT sleep loop did not finish");
+    session.start(true);
+    puts("ARM11-CCNT-PASS");
+}
+
 static void testClockSwitching(ScriptSession& session) {
     int originalSystem = session.systemType;
     session.systemType = 2;
@@ -13583,6 +13652,7 @@ int main(int argc, char** argv) {
         testGpuInterruptLines(session);
         testPdcPeriodicIrq(session);
         testPdcRegisters(session);
+        testArm11CycleCounter(session);
         testClockSwitching(session);
         testArm11DataCache(session);
         testCacheDiagnostics(session);

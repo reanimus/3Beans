@@ -1499,6 +1499,24 @@ Only ARM CPU data accesses trigger watchpoints. Instruction fetches, Lua inspect
 physical device/DMA traffic, GPU, and DSP accesses do not. This implementation does not
 add a remote debugger or DSP stepping. Use the separate `dma` event for DMA data accesses.
 
+## ARM11 cycle counter
+
+The per-core CP15 PMNC/CCNT registers (`c15,c12,0/1`, opcode1=0) now count
+emulated CPU clocks. PMNC.E enables counting after three CPU clocks; D divides
+CCNT by 64, C resets CCNT, P resets the two PMN counters, and overflow flags
+are sticky/write-one-to-clear. Reserved bits and reset commands read zero.
+CCNT and both PMNs support writes; PMNs currently count only event `0xFF`
+(CPU clocks). Nonzero opcode1 read banks remain zero, matching the console
+census. User-mode accesses retain the normal privileged CP15 fault behavior.
+
+Counting uses interpreter instruction cycles before master-clock scaling, so
+2x/3x CPU modes naturally count faster and WFI/WFE standby does not count.
+This lets guest CCNT-based delays terminate, including the instruction FIRM's
+User-mode `svcSleepThread`. Instruction/cache/stall event sources, PMUIRQ
+routing and exact pipeline/exception-entry counting remain unimplemented;
+these counters do not establish cycle-accurate instruction timing.
+Reference: DDI0360F sections 3.4.27–3.4.29.
+
 ## ARM11 data cache
 
 Guest ARM11 data accesses now use a 16 KiB, four-way, physically indexed and

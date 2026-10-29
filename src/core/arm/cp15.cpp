@@ -826,9 +826,37 @@ bool Cp15::coprocessorAllowed(CpuId id, unsigned number, bool user) const {
     return access == 3 || (access == 1 && !user);
 }
 
-uint32_t Cp15::readReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp) {
+void Cp15::advancePmu(CpuId id, unsigned cycles) {
+    auto &p = pmu[id];
+    if (!(p.control & 1)) return;
+    // DDI0360F 3.4.27: three CPU clocks from enable until counting starts.
+    unsigned delayed = std::min(cycles, p.enableDelay);
+    p.enableDelay -= delayed; cycles -= delayed;
+    auto add = [&](unsigned counter, uint32_t amount, unsigned flag) {
+        uint32_t before = p.counter[counter];
+        p.counter[counter] += amount;
+        if (p.counter[counter] < before) p.control |= BIT(flag);
+    };
+    unsigned ccnt = cycles;
+    if (p.control & BIT(3)) {
+        ccnt = (p.divider + cycles) / 64;
+        p.divider = (p.divider + cycles) % 64;
+    }
+    add(0, ccnt, 10);
+    // Only the clock event is modeled. Pipeline/cache/stall event sources and
+    // PMUIRQ routing remain separate fidelity work.
+    if (((p.control >> 20) & 255) == 255) add(1, cycles, 8);
+    if (((p.control >> 12) & 255) == 255) add(2, cycles, 9);
+}
+
+uint32_t Cp15::readReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp, uint8_t opcode1) {
     // Read a value from a CP15 register
     if (id != ARM9) { // ARM11
+        if (cn == 15 && cm == 12 && cp < 4) {
+            // The console's full MRC census reads zero in opcode1 banks 1-7.
+            if (opcode1) return 0;
+            return cp ? pmu[id].counter[cp - 1] : pmu[id].control;
+        }
         if (cn == 1 && cm == 0) cp &= 3; // Hardware aliases opc2 4-7.
         switch ((cn << 16) | (cm << 8) | cp) {
             case 0x000002: case 0x000004: case 0x000006: case 0x000007:
@@ -897,10 +925,23 @@ uint32_t Cp15::readReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp) {
     return 0;
 }
 
-void Cp15::writeReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp, uint32_t value) {
+void Cp15::writeReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp, uint32_t value, uint8_t opcode1) {
     // Write a value to a CP15 register
     if (cn == 7 && cacheMaintenance(id, cm, cp, value)) return;
     if (id != ARM9) { // ARM11
+        if (!opcode1 && cn == 15 && cm == 12 && cp < 4) {
+            auto &p = pmu[id];
+            if (cp) p.counter[cp - 1] = value;
+            else {
+                if ((value & 1) && !(p.control & 1)) p.enableDelay = 3;
+                if (value & BIT(2)) { p.counter[0] = 0; p.divider = 0; }
+                if (value & BIT(1)) p.counter[1] = p.counter[2] = 0;
+                // Event selectors/interrupt enables/D/E, W1C overflow flags;
+                // P/C self-clear and reserved bits read zero (3.4.27).
+                p.control = (value & 0x0FFFF079) | (p.control & ~value & 0x700);
+            }
+            return;
+        }
         switch ((cn << 16) | (cm << 8) | cp) {
             // ACTLR stores prediction, cache policy, SMP and parity controls.
             // SMP participates in data-cache policy; prediction timing is absent.

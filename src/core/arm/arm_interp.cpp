@@ -118,6 +118,10 @@ template <bool cores, bool dsp, bool debug> void ArmInterp::runFrame(Core &core)
                     ArmInterp& cpu = core.arms[i];
                     if (i == ARM9) cpu.cycles = core.globalCycles + ticks * 2;
                     else {
+                        // CPU clocks, before scaling to scheduler master clocks.
+                        // Halted WFI/WFE cores retire no instructions and do not
+                        // advance their counters while in standby.
+                        core.cp15.advancePmu(CpuId(i), ticks);
                         // Carry fractional master cycles across instructions at 2x/3x.
                         unsigned scaled = ticks + cpu.clockPhase;
                         cpu.cycles = core.globalCycles + scaled / cpu.clockScale;

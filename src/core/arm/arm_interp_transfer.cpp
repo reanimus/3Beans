@@ -1160,7 +1160,7 @@ int ArmInterp::mrc(uint32_t opcode) { // MRC Pn,<cpopc>,Rd,Cn,Cm,<cp>
         if (id != ARM9 && (cpsr & 31) == 0x10 &&
             !(cpopc == 0 && cn == 13 && cm == 0 && (cp == 2 || cp == 3)))
             return undefinedInstruction();
-        uint32_t value = core.cp15.readReg(id, cn, cm, cp);
+        uint32_t value = core.cp15.readReg(id, cn, cm, cp, cpopc);
         if (((opcode >> 12) & 15) == 15)
             cpsr = (cpsr & 0x0FFFFFFF) | (value & 0xF0000000);
         else *rd = value;
@@ -1248,7 +1248,7 @@ int ArmInterp::mcr(uint32_t opcode) { // MCR Pn,<cpopc>,Rd,Cn,Cm,<cp>
                 ((cm == 5 && cp == 4) || (cm == 10 && (cp == 4 || cp == 5)));
             if (!thread && !barrier) return undefinedInstruction();
         }
-        core.cp15.writeReg(id, cn, cm, cp, rd);
+        core.cp15.writeReg(id, cn, cm, cp, rd, cpopc);
         return 1;
     }
 
