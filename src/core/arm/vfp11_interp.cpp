@@ -540,7 +540,7 @@ void Vfp11Interp::fstmia(uint8_t fd, uint32_t rn, uint8_t ofs, bool wide) { // F
     if (!checkEnable()) return;
     core.cp15.checkNaturalAlignment(id, rn, 4, true);
     unsigned wordXor = wide && (core.arms[id].cpsr & BIT(9)) ? 1 : 0;
-    for (int i = 0; i < ofs; i++)
+    for (int i = 0; i < (wide ? ofs & ~1 : ofs); i++)
         core.cp15.write<uint32_t>(id, rn + (i << 2), regs.u32[((fd + i) & 0x1F) ^ wordXor]);
 }
 
@@ -549,7 +549,7 @@ void Vfp11Interp::fstmiaW(uint8_t fd, uint32_t *rn, uint8_t ofs, bool wide) { //
     if (!checkEnable()) return;
     core.cp15.checkNaturalAlignment(id, *rn, 4, true);
     unsigned wordXor = wide && (core.arms[id].cpsr & BIT(9)) ? 1 : 0;
-    for (int i = 0; i < ofs; i++)
+    for (int i = 0; i < (wide ? ofs & ~1 : ofs); i++)
         core.cp15.write<uint32_t>(id, *rn + (i << 2), regs.u32[((fd + i) & 0x1F) ^ wordXor]);
     *rn += (ofs << 2);
 }
@@ -560,7 +560,7 @@ void Vfp11Interp::fstmdbW(uint8_t fd, uint32_t *rn, uint8_t ofs, bool wide) { //
     core.cp15.checkNaturalAlignment(id, *rn - (ofs << 2), 4, true);
     uint32_t address = *rn - (ofs << 2);
     unsigned wordXor = wide && (core.arms[id].cpsr & BIT(9)) ? 1 : 0;
-    for (int i = 0; i < ofs; i++)
+    for (int i = 0; i < (wide ? ofs & ~1 : ofs); i++)
         core.cp15.write<uint32_t>(id, address + (i << 2), regs.u32[((fd + i) & 0x1F) ^ wordXor]);
     // Preserve the base on a data abort so the instruction can be retried.
     *rn = address;

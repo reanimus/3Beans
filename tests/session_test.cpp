@@ -12435,6 +12435,10 @@ static void testFirmFailureRegressions(ScriptSession& session) {
             uint32_t value;
             vfp.readSingleS(0, &value, 5, 0, 0);
             check(value == 0x5500000A && cpu.debugReadRegister("r1") == data + 28, "FLDMX loaded its unused trailing word");
+            mem.write<uint32_t>(id, data + 24, 0xD00DFEED);
+            cpu.debugWriteRegister("r1", data); step(0xECA12B07); // FSTMIAX r1!,{d2-d4}
+            check(mem.read<uint32_t>(id, data + 24) == 0xD00DFEED && cpu.debugReadRegister("r1") == data + 28,
+                "FSTMX accessed its unused trailing word");
             check(!vfp.loadMemoryD(6, 0, &value, 2) && !vfp.storeMemoryD(6, 0, &value, 2),
                 "VFPv2 D=1 memory encoding accepted");
         }
