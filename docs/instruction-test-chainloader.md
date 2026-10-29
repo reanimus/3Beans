@@ -1,5 +1,9 @@
 # Instruction-test FIRM through the NAND/Luma boot chain
 
+The subsequent [complete 369-entry run](instruction-test-run-2026-10-29.md)
+finishes and powers off: 333 PASS, 36 FAIL, 0 ABORTED, with validated output.
+The bounded boot investigations below explain the prerequisite fixes.
+
 Verified 2026-10-29 after commit `7057f82`. The instruction FIRM now boots through
 Boot ROM → NAND boot9strap → Luma3DS 13.4 → payload chainloader, mounts SD, and
 begins its autorun selection. A bounded production run completes the first eight

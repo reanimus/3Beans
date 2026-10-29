@@ -4,6 +4,11 @@ Recorded 2026-09-20 against the working tree containing the CP15 readback, UDF,
 and `--trap-unhandled-instructions` changes. This is a source audit, not an
 exhaustive instruction-conformance or hardware-validation report.
 
+The [2026-10-29 normal-boot run](instruction-test-run-2026-10-29.md) now executes
+all 369 selected firmware entry-runs: 333 PASS, 36 FAIL, 0 ABORTED. It exposes
+remaining flag, privilege, alignment, transfer, control and secondary-core gaps;
+the report and JSON companion list their cases and hardware census differences.
+
 ## Targets and evidence
 
 - **ARM9:** ARM946E-S, ARMv5TE.

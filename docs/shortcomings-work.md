@@ -6678,3 +6678,27 @@ the 369-entry suite. Focused sanitizer regressions cover the new cache data,
 coherent/exclusive accesses, GPU visibility and CP14 register behavior; hardware
 follow-up requests cover replacement, set/way/lockdown and Monitor-mode masks.
 GBA execution remains a deferred stretch goal.
+
+## Complete instruction-FIRM run (2026-10-29)
+
+Boot fixes were committed as `9957669`. The first extended run reached entry
+148 (`EXCL_PROBES`) but could not leave its 2 ms SVC sleep: CCNT was a constant
+zero. Commit `6151d0a` adds per-core PMNC/CCNT and clock event 0xFF, reset,
+division, overflow state and standby exclusion. Native and sanitizer regressions
+include a guest counter-based polling delay. Other PMU event sources, IRQ
+routing and precise pipeline timing remain incomplete.
+
+The fresh normal-boot run `261029-102725` then completes all 369 entries and
+powers off: **333 PASS, 36 FAIL, 0 ABORTED**, with 73,063 passing assertions,
+244 failing assertions and one contained unexpected exception. The official
+integrity check validates 369 entry logs and 38 census tables with zero errors
+or warnings. The same-build physical reference passes all 369 entries; 100
+completion/exception-class records differ across eight census tables.
+
+The [complete report](instruction-test-run-2026-10-29.md) and its JSON companion
+record every failed assertion and census class difference. Main follow-ups are
+shared integer flags, User CPSR masks, legacy alignment, VFP transfer/trigger
+semantics, ARM9 controls/cache visibility, and secondary-core availability.
+Six entry-runs encounter secondary-core setup/release timeouts, limiting their
+SMP coverage. This full run supplies additional conformance evidence beyond the
+original scoped source audit; GBA execution remains a stretch goal.

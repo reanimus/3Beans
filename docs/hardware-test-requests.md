@@ -312,6 +312,29 @@ would help validate the newly exercised behavior on the physical Old 3DS:
   while clearing BCR0, before an entry name existed; such markers would make
   startup failures easier to distinguish from a test-case failure.
 
+## Runner features suggested by the complete emulator run
+
+The [369-entry run report](instruction-test-run-2026-10-29.md) includes paired
+hardware evidence for the failing cases. These runner changes would make
+future emulator investigations easier:
+
+- **Progress outside `tc_run`.** Publish the active entry at the privileged
+  entry boundary, and identify helper calls that run outside an exception-
+  guarded case. The `EXCL_PROBES` sleep hang left the heartbeat naming the last
+  `UNALIGNED_ACCESS` case. Keep instrumentation outside live exclusive-access
+  sequences and temporary MMU/interrupt configurations.
+- **Independent diagnostics for polling helpers.** Optionally bound a runner
+  helper's CCNT polling loop with a private-timer/watchdog-counter observation,
+  and record PMNC/CCNT plus the helper name if no progress occurs. With CCNT
+  unimplemented, `svcSleepThread(2 ms)` loops in SVC mode while the ordinary
+  case watchdog is inactive. This should diagnose runner infrastructure without
+  altering the instruction sequence being measured.
+- **Explicit autorun entry/mode filters.** An entry list and CPU/mode selection
+  recorded in the run header would make physical replays of a failing group
+  easier. `profile` currently records a label and does not change selection.
+  Preserve the current default selection and export the requested entry list
+  so the integrity checker can detect an omitted requested entry.
+
 ## References
 
 - ARM11 MPCore TRM DDI0360F, sections 12.3 and 12.5, especially Tables 12-13/14.
