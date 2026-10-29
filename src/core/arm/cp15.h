@@ -66,6 +66,8 @@ public:
     void reset();
     bool coprocessorAllowed(CpuId id, unsigned number, bool user) const;
     bool smpEnabled(CpuId id) const { return id != ARM9 && (auxiliaryRegs[id] & BIT(5)); }
+    bool legacyUnaligned(CpuId id) const { return id == ARM9 || !(ctrlRegs[id] & BIT(22)); }
+    bool loadInterworking(CpuId id) const { return !(ctrlRegs[id] & BIT(15)); }
     uint8_t *getReadPtr(CpuId id, uint32_t address, bool instruction = true, unsigned width = 1);
 
     void mmuInvalidate(CpuId id);
@@ -172,6 +174,7 @@ private:
     uint32_t threadIdRegs[MAX_CPUS - 1][3] = {};
     uint32_t dtcmReg = 0;
     uint32_t itcmReg = 0;
+    uint32_t processId9 = 0;
 
     uint32_t modifiedAddress(CpuId id, uint32_t address) const;
     uint32_t mmuTranslate(CpuId id, uint32_t address, MmuMap *mapping = nullptr);

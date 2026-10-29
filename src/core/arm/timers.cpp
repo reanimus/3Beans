@@ -84,10 +84,9 @@ void Timers::underflowMp(CpuId id, int i) {
         mpTmcnt[id][i] &= ~BIT(0);
     }
 
-    // Trigger an underflow interrupt if enabled
-    if (~mpTmcnt[id][i] & BIT(2)) return;
-    core.interrupts.sendInterrupt(id, 0x1D + i);
+    // Expiry sets the event flag even with interrupt generation disabled.
     mpTmirq[id][i] |= BIT(0);
+    if (mpTmcnt[id][i] & BIT(2)) core.interrupts.sendInterrupt(id, 0x1D + i);
 }
 
 void Timers::overflowTm(int i) {

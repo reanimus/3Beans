@@ -2500,6 +2500,11 @@ static void testTlbLockdown(ScriptSession& session) {
         cp.writeReg(id, 1, 0, 0, BIT(0) | BIT(23)); cp.writeReg(id, 2, 0, 0, table);
         cp.writeReg(id, 2, 0, 2, 0); cp.writeReg(id, 3, 0, 0, 1); cp.writeReg(id, 13, 0, 1, 1);
         check(cp.readReg(id, 10, 0, 0) == 0, "TLB lockdown reset incorrect");
+        // A previously cached instruction translation must stay cached while a
+        // data walk fills a locked entry; otherwise a fetch replaces that entry.
+        core.memory.write<uint32_t>(id, table + (0x60000000 >> 18), 0x20000C02);
+        cp.readCode<uint32_t>(id, 0x60030000);
+
         cp.writeReg(id, 10, 0, 0, UINT32_MAX);
         check(cp.readReg(id, 10, 0, 0) == 0x1C000001, "TLB lockdown write mask differs from hardware");
         for (unsigned slot = 0; slot < 8; ++slot) {
@@ -2509,6 +2514,7 @@ static void testTlbLockdown(ScriptSession& session) {
             core.memory.write<uint32_t>(id, pa + 0x1000, 0xDCBA0000 + slot);
             cp.writeReg(id, 10, 0, 0, (slot << 26) | 1);
             check(cp.read<uint32_t>(id, va) == 0xABCD0000 + slot, "Lockdown fill failed");
+            cp.readCode<uint32_t>(id, 0x60030000);
             core.memory.write<uint32_t>(id, table + (va >> 18), 0);
         }
         cp.writeReg(id, 10, 0, 0, 0);
@@ -12321,6 +12327,132 @@ static void testLegacyCapture(ScriptSession& session) {
     session.start(true);
 }
 
+// Regressions from the complete d31741e1b921 FIRM run and DDI0100I MSR/
+// AddWithCarry rules. The arithmetic oracle uses widened unsigned/signed sums.
+static void testFirmFailureRegressions(ScriptSession& session) {
+    session.start(true);
+    auto &core = *session.core; auto &cp = core.cp15; auto &mem = core.memory;
+    constexpr uint32_t code = 0x20030000, data = 0x20031000;
+    for (auto &cpu : core.arms) cpu.halt(0xFF);
+    for (CpuId id : {ARM11A, ARM9}) {
+        cp.writeReg(id, 1, 0, 0, 0);
+        auto &cpu = core.arms[id]; cpu.unhalt(0xFF);
+        auto step = [&](uint32_t opcode, uint32_t psr = 0xDF) {
+            mem.write<uint32_t>(id, code, opcode); mem.write<uint32_t>(id, code + 4, 0xEAFFFFFE);
+            cpu.debugWriteRegister("cpsr", psr); cpu.debugWriteRegister("pc", code);
+            check(session.advance(id) == "step", "FIRM regression instruction failed to step");
+        };
+        constexpr uint32_t words[] = {0,1,0x7FFFFFFF,0x80000000,0xFFFFFFFF,0x12345678};
+        for (auto a : words) for (auto b : words) for (unsigned flags = 0; flags < 16; ++flags) {
+            unsigned carry = (flags >> 1) & 1;
+            uint64_t sum = uint64_t(b) + uint32_t(~a) + carry;
+            int64_t signedSum = int64_t(int32_t(b)) - int64_t(int32_t(a)) - 1 + carry;
+            uint32_t result = uint32_t(sum);
+            uint32_t nzcv = (result & 0x80000000) | (result == 0 ? BIT(30) : 0) |
+                (sum >> 32 ? BIT(29) : 0) |
+                (signedSum < INT32_MIN || signedSum > INT32_MAX ? BIT(28) : 0);
+            cpu.debugWriteRegister("r1", a); cpu.debugWriteRegister("r2", b);
+            step(0xE0F10002, 0xDF | (flags << 28)); // RSCS r0,r1,r2
+            check(cpu.debugReadRegister("r0") == result &&
+                (cpu.debugReadRegister("cpsr") & 0xF0000000) == nzcv, "RSCS retained old C/V flags");
+        }
+        for (auto a : words) for (unsigned flags = 0; flags < 16; ++flags) {
+            cpu.debugWriteRegister("r1", a); step(0x4248, 0xFF | (flags << 28)); // NEGS r0,r1
+            uint32_t result = 0u - a;
+            uint32_t nzcv = (result & BIT(31)) | (result == 0 ? BIT(30) | BIT(29) : 0) |
+                (a == 0x80000000 ? BIT(28) : 0);
+            check(cpu.debugReadRegister("r0") == result &&
+                (cpu.debugReadRegister("cpsr") & 0xF0000000) == nzcv, "Thumb NEG overflow/borrow flags wrong");
+        }
+        for (unsigned fields = 1; fields < 16; ++fields) {
+            uint32_t bytes = 0;
+            for (unsigned n = 0; n < 4; ++n) if (fields & BIT(n)) bytes |= 0xFFu << (8 * n);
+            uint32_t allowed = bytes & (id == ARM9 ? 0xF8000000 : 0xF80F0200);
+            cpu.debugWriteRegister("r0", 0x980F03BF);
+            step(0xE120F000 | (fields << 16), 0x600000D0); // MSR CPSR_<fields>,r0
+            check(cpu.debugReadRegister("cpsr") == ((0x600000D0 & ~allowed) | (0x980F03BF & allowed)),
+                "User MSR register wrote a privileged/state bit");
+            step(0xE320F000 | (fields << 16) | 0x30, 0x600000D0); // immediate T/mode write
+            check(cpu.debugReadRegister("cpsr") == (0x600000D0 & ~allowed),
+                "User MSR immediate wrote a privileged/state bit");
+        }
+        cpu.debugWriteRegister("r1", data);
+        step(0xE581F000); // STR pc,[r1]
+        check(mem.read<uint32_t>(id, data) == code + (id == ARM9 ? 12 : 8), "STR stored wrong PC offset");
+        step(0xE8818000); // STMIA r1,{pc}
+        check(mem.read<uint32_t>(id, data) == code + (id == ARM9 ? 12 : 8), "STM stored wrong PC offset");
+        for (uint32_t l4 : {0u, BIT(15)}) {
+            cp.writeReg(id, 1, 0, 0, l4);
+            mem.write<uint32_t>(id, data, (code + 0x40) | 1);
+            for (uint32_t opcode : {0xE591F000u, 0xE8918000u}) { // LDR/LDM pc,[r1]
+                step(opcode);
+                check(bool(cpu.debugReadRegister("cpsr") & BIT(5)) == (l4 == 0), "Load-PC ignored SCTLR.L4");
+            }
+        }
+        cp.writeReg(id, 1, 0, 0, 0);
+        if (id == ARM9) {
+            cp.writeReg(id, 9, 1, 1, 0x20); // ITCM 128 MiB mirror.
+            cp.writeReg(id, 9, 1, 0, 0x2000000A); // DTCM initially outside ITCM.
+            cp.writeReg(id, 1, 0, 0, BIT(16) | BIT(18));
+            cp.write<uint32_t>(id, 0x01FFFC00, 0x17C3017C);
+            cp.write<uint32_t>(id, 0x20003C00, 0xD7C301D7);
+            cp.writeReg(id, 9, 1, 0, 0x01FFC00A);
+            check(cp.read<uint32_t>(id, 0x01FFFC00) == 0x17C3017C, "ITCM lost overlap priority");
+            cp.writeReg(id, 1, 0, 0, BIT(16) | BIT(18) | BIT(19));
+            check(cp.read<uint32_t>(id, 0x01FFFC00) == 0xD7C301D7, "ITCM load mode hid overlapped DTCM");
+            cp.write<uint32_t>(id, 0x01FFFC00, 0x77778888);
+            cp.writeReg(id, 1, 0, 0, BIT(16) | BIT(18));
+            check(cp.read<uint32_t>(id, 0x01FFFC00) == 0x77778888, "ITCM load-mode write missed ITCM");
+            cp.writeReg(id, 1, 0, 0, 0);
+            for (unsigned nibble = 0; nibble < 16; ++nibble) {
+                cp.writeReg(id, 13, 0, 1, (nibble << 28) | 0xA5A5A50);
+                check(cp.readReg(id, 13, 1, 1) == ((nibble << 28) | 0xA5A5A50), "ARM9 PID alias not stored");
+                step(0xEE1DFF31); // MRC p15,0,pc,c13,c1,1
+                check((cpu.debugReadRegister("cpsr") >> 28) == nibble, "MRC pc failed to set NZCV from PID");
+            }
+            step(0xEE0F0F58); // MCR p15,0,r0,c15,c8,2, alternate ARM946 WFI.
+            check(cpu.halted & BIT(0), "ARM9 alternate WFI returned without entering standby");
+
+        } else {
+            for (unsigned alias = 0; alias < 16; ++alias) {
+                step(0xB650 | alias, 0xFF);
+                check((cpu.debugReadRegister("cpsr") & BIT(9)) == ((alias & 8) << 6),
+                    "Hardware SETEND Thumb alias not decoded");
+            }
+            // d31741 ALIGN_UA cases 22 and 76: U=0 aligns, only LDR/SWP rotate.
+            mem.write<uint32_t>(id, data, 0xB3A29180); mem.write<uint32_t>(id, data + 4, 0xF7E6D5C4);
+            cpu.debugWriteRegister("r1", data + 1);
+            step(0xE5910000);
+            check(cpu.debugReadRegister("r0") == 0x80B3A291, "ARM11 legacy LDR alignment wrong");
+            step(0xE8910005);
+            check(cpu.debugReadRegister("r0") == 0xB3A29180 && cpu.debugReadRegister("r2") == 0xF7E6D5C4,
+                "Legacy LDM rotated/spanned its words");
+            cp.writeReg(id, 1, 0, 2, 0xF00000);
+            auto &vfp = core.vfp11s[id]; vfp.writeSingleS(7, BIT(30), 8, 0, 0);
+            for (unsigned i = 0; i < 32; ++i) vfp.writeSingleS(0, 0x55000000 + i, i >> 1, 0, (i & 1) << 2);
+            for (unsigned i = 0; i < 7; ++i) mem.write<uint32_t>(id, data + i * 4, 0xAB000000 + i);
+            cpu.debugWriteRegister("r1", data); step(0xECB12B07); // FLDMIAX r1!,{d2-d4}
+            uint32_t value;
+            vfp.readSingleS(0, &value, 5, 0, 0);
+            check(value == 0x5500000A && cpu.debugReadRegister("r1") == data + 28, "FLDMX loaded its unused trailing word");
+            check(!vfp.loadMemoryD(6, 0, &value, 2) && !vfp.storeMemoryD(6, 0, &value, 2),
+                "VFPv2 D=1 memory encoding accepted");
+        }
+        cpu.halt(0xFF);
+    }
+    auto &timers = core.timers;
+    timers.writeMpTmcnt(ARM11A, 0, ~0u, 0);
+    timers.writeMpReload(ARM11A, 0, ~0u, 1);
+    timers.writeMpTmcnt(ARM11A, 0, ~0u, 1); // Single-shot, IRQ disabled.
+    core.runFrame();
+    check(timers.readMpTmirq(ARM11A, 0) == 1 && timers.readMpCounter(ARM11A, 0) == 0,
+        "Private timer event flag incorrectly gated by interrupt enable");
+    timers.writeMpTmirq(ARM11A, 0, ~0u, 0);
+    check(timers.readMpTmirq(ARM11A, 0) == 1, "Timer event flag cleared by writing zero");
+    timers.writeMpTmirq(ARM11A, 0, ~0u, 1);
+    check(!timers.readMpTmirq(ARM11A, 0), "Timer event flag W1C failed");
+}
+
 static void testArm11CycleCounter(ScriptSession& session) {
     session.start(true);
     auto &core = *session.core; auto &cp = core.cp15; auto &mem = core.memory;
@@ -13652,6 +13784,7 @@ int main(int argc, char** argv) {
         testGpuInterruptLines(session);
         testPdcPeriodicIrq(session);
         testPdcRegisters(session);
+        testFirmFailureRegressions(session);
         testArm11CycleCounter(session);
         testClockSwitching(session);
         testArm11DataCache(session);

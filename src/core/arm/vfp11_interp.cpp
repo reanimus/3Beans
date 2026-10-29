@@ -184,6 +184,7 @@ bool Vfp11Interp::loadMemoryS(uint8_t cpopc, uint8_t cd, uint32_t *rn, uint8_t o
 }
 
 bool Vfp11Interp::loadMemoryD(uint8_t cpopc, uint8_t cd, uint32_t *rn, uint8_t ofs) {
+    if (cpopc & 2) return false; // VFPv2 has D0-D15; D=1 is an undefined encoding.
     // Execute a VFP11 memory load instruction
     uint8_t fd = (cd << 1) | ((cpopc >> 1) & 0x1);
     switch (uint8_t puw = ((cpopc >> 1) & 0x6) | (cpopc & 0x1)) {
@@ -218,6 +219,7 @@ bool Vfp11Interp::storeMemoryS(uint8_t cpopc, uint8_t cd, uint32_t *rn, uint8_t 
 }
 
 bool Vfp11Interp::storeMemoryD(uint8_t cpopc, uint8_t cd, uint32_t *rn, uint8_t ofs) {
+    if (cpopc & 2) return false;
     // Execute a VFP11 memory store instruction
     uint8_t fd = (cd << 1) | ((cpopc >> 1) & 0x1);
     switch (uint8_t puw = ((cpopc >> 1) & 0x6) | (cpopc & 0x1)) {
@@ -475,7 +477,7 @@ void Vfp11Interp::fldmia(uint8_t fd, uint32_t rn, uint8_t ofs, bool wide) { // F
     if (!checkEnable()) return;
     core.cp15.checkNaturalAlignment(id, rn, 4, false);
     unsigned wordXor = wide && (core.arms[id].cpsr & BIT(9)) ? 1 : 0;
-    for (int i = 0; i < ofs; i++)
+    for (int i = 0; i < (wide ? ofs & ~1 : ofs); i++)
         regs.u32[((fd + i) & 0x1F) ^ wordXor] = core.cp15.read<uint32_t>(id, rn + (i << 2));
 }
 
@@ -484,7 +486,7 @@ void Vfp11Interp::fldmiaW(uint8_t fd, uint32_t *rn, uint8_t ofs, bool wide) { //
     if (!checkEnable()) return;
     core.cp15.checkNaturalAlignment(id, *rn, 4, false);
     unsigned wordXor = wide && (core.arms[id].cpsr & BIT(9)) ? 1 : 0;
-    for (int i = 0; i < ofs; i++)
+    for (int i = 0; i < (wide ? ofs & ~1 : ofs); i++)
         regs.u32[((fd + i) & 0x1F) ^ wordXor] = core.cp15.read<uint32_t>(id, *rn + (i << 2));
     *rn += (ofs << 2);
 }
@@ -495,7 +497,7 @@ void Vfp11Interp::fldmdbW(uint8_t fd, uint32_t *rn, uint8_t ofs, bool wide) { //
     core.cp15.checkNaturalAlignment(id, *rn - (ofs << 2), 4, false);
     uint32_t address = *rn - (ofs << 2);
     unsigned wordXor = wide && (core.arms[id].cpsr & BIT(9)) ? 1 : 0;
-    for (int i = 0; i < ofs; i++)
+    for (int i = 0; i < (wide ? ofs & ~1 : ofs); i++)
         regs.u32[((fd + i) & 0x1F) ^ wordXor] = core.cp15.read<uint32_t>(id, address + (i << 2));
     // Preserve the base on a data abort so the instruction can be retried.
     *rn = address;

@@ -200,23 +200,23 @@ FORCE_INLINE int ArmInterp::ldrOf(uint32_t opcode, uint32_t op2) { // LDR Rd,[Rn
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     *op0 = core.cp15.read<uint32_t>(id, op1 += op2);
 
-    // Rotate misaligned reads on ARM9
-    if (id == ARM9 && (op1 & 0x3)) {
+    // Legacy word loads rotate the aligned word (ARM9, or ARM11 U=0).
+    if (core.cp15.legacyUnaligned(id) && (op1 & 0x3)) {
         uint8_t shift = (op1 & 0x3) << 3;
         *op0 = (*op0 << (32 - shift)) | (*op0 >> shift);
     }
 
     // Handle pipelining and THUMB switching
     if (op0 != registers[15]) return 1;
-    cpsr |= (*op0 & 0x1) << 5;
+    if (core.cp15.loadInterworking(id)) cpsr |= (*op0 & 0x1) << 5;
     flushPipeline();
     return 5;
 }
 
 FORCE_INLINE int ArmInterp::strOf(uint32_t opcode, uint32_t op2) { // STR Rd,[Rn,op2]
     // Word store, pre-adjust without writeback
-    // When used as Rd, the program counter is read with +4
-    uint32_t op0 = *registers[(opcode >> 12) & 0xF] + (((opcode & 0xF000) == 0xF000) << 2);
+    // ARM9 stores PC+12; MPCore stores PC+8.
+    uint32_t op0 = *registers[(opcode >> 12) & 0xF] + ((id == ARM9 && (opcode & 0xF000) == 0xF000) << 2);
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     core.cp15.write<uint32_t>(id, op1 + op2, op0);
     return 1;
@@ -301,7 +301,7 @@ FORCE_INLINE int ArmInterp::ldrbPr(uint32_t opcode, uint32_t op2) { // LDRB Rd,[
 
     // Handle pipelining and THUMB switching
     if (op0 != registers[15]) return 1;
-    cpsr |= (*op0 & 0x1) << 5;
+    if (core.cp15.loadInterworking(id)) cpsr |= (*op0 & 0x1) << 5;
     flushPipeline();
     return 5;
 }
@@ -344,23 +344,23 @@ FORCE_INLINE int ArmInterp::ldrPr(uint32_t opcode, uint32_t op2) { // LDR Rd,[Rn
     uint32_t address = *op1 += op2;
     *op0 = core.cp15.read<uint32_t>(id, address);
 
-    // Rotate misaligned reads on ARM9
-    if (id == ARM9 && (address & 0x3)) {
+    // Legacy word loads rotate the aligned word (ARM9, or ARM11 U=0).
+    if (core.cp15.legacyUnaligned(id) && (address & 0x3)) {
         uint8_t shift = (address & 0x3) << 3;
         *op0 = (*op0 << (32 - shift)) | (*op0 >> shift);
     }
 
     // Handle pipelining and THUMB switching
     if (op0 != registers[15]) return 1;
-    cpsr |= (*op0 & 0x1) << 5;
+    if (core.cp15.loadInterworking(id)) cpsr |= (*op0 & 0x1) << 5;
     flushPipeline();
     return 5;
 }
 
 FORCE_INLINE int ArmInterp::strPr(uint32_t opcode, uint32_t op2) { // STR Rd,[Rn,op2]!
     // Word store, pre-adjust with writeback
-    // When used as Rd, the program counter is read with +4
-    uint32_t op0 = *registers[(opcode >> 12) & 0xF] + (((opcode & 0xF000) == 0xF000) << 2);
+    // ARM9 stores PC+12; MPCore stores PC+8.
+    uint32_t op0 = *registers[(opcode >> 12) & 0xF] + ((id == ARM9 && (opcode & 0xF000) == 0xF000) << 2);
     uint32_t *op1 = registers[(opcode >> 16) & 0xF];
     core.cp15.write<uint32_t>(id, *op1 += op2, op0);
     return 1;
@@ -412,7 +412,7 @@ FORCE_INLINE int ArmInterp::ldrbPt(uint32_t opcode, uint32_t op2) { // LDRB Rd,[
 
     // Handle pipelining and THUMB switching
     if (op0 != registers[15]) return 1;
-    cpsr |= (*op0 & 0x1) << 5;
+    if (core.cp15.loadInterworking(id)) cpsr |= (*op0 & 0x1) << 5;
     flushPipeline();
     return 5;
 }
@@ -459,15 +459,15 @@ FORCE_INLINE int ArmInterp::ldrPt(uint32_t opcode, uint32_t op2) { // LDR Rd,[Rn
     uint32_t address = (*op1 += op2) - op2;
     *op0 = core.cp15.read<uint32_t>(id, address, opcode & BIT(21));
 
-    // Rotate misaligned reads on ARM9
-    if (id == ARM9 && (address & 0x3)) {
+    // Legacy word loads rotate the aligned word (ARM9, or ARM11 U=0).
+    if (core.cp15.legacyUnaligned(id) && (address & 0x3)) {
         uint8_t shift = (address & 0x3) << 3;
         *op0 = (*op0 << (32 - shift)) | (*op0 >> shift);
     }
 
     // Handle pipelining and THUMB switching
     if (op0 != registers[15]) return 1;
-    cpsr |= (*op0 & 0x1) << 5;
+    if (core.cp15.loadInterworking(id)) cpsr |= (*op0 & 0x1) << 5;
     flushPipeline();
     return 5;
 }
@@ -475,8 +475,8 @@ FORCE_INLINE int ArmInterp::ldrPt(uint32_t opcode, uint32_t op2) { // LDR Rd,[Rn
 FORCE_INLINE int ArmInterp::strPt(uint32_t opcode, uint32_t op2) { // STR Rd,[Rn],op2
     // P=0,W=1 selects the T variant: only the data access uses User permissions.
     // Word store, post-adjust
-    // When used as Rd, the program counter is read with +4
-    uint32_t op0 = *registers[(opcode >> 12) & 0xF] + (((opcode & 0xF000) == 0xF000) << 2);
+    // ARM9 stores PC+12; MPCore stores PC+8.
+    uint32_t op0 = *registers[(opcode >> 12) & 0xF] + ((id == ARM9 && (opcode & 0xF000) == 0xF000) << 2);
     uint32_t *op1 = registers[(opcode >> 16) & 0xF];
     core.cp15.write<uint32_t>(id, *op1, op0, opcode & BIT(21));
     *op1 += op2;
@@ -504,7 +504,7 @@ int ArmInterp::ldmda(uint32_t opcode) { // LDMDA Rn, <Rlist>
 
     // Handle pipelining and THUMB switching
     if (~opcode & BIT(15)) return m + (m < 2);
-    cpsr |= (*registers[15] & 0x1) << 5;
+    if (core.cp15.loadInterworking(id)) cpsr |= (*registers[15] & 0x1) << 5;
     flushPipeline();
     return m + 4;
 }
@@ -515,7 +515,7 @@ int ArmInterp::stmda(uint32_t opcode) { // STMDA Rn, <Rlist>
     uint32_t op0 = *registers[(opcode >> 16) & 0xF] - (m << 2);
     for (int i = 0; i < 16; i++) {
         if (~opcode & BIT(i)) continue;
-        core.cp15.write<uint32_t>(id, op0 += 4, *registers[i]);
+        core.cp15.write<uint32_t>(id, op0 += 4, *registers[i] + ((id == ARM9 && i == 15) ? 4 : 0));
     }
     return m + (m < 2);
 }
@@ -532,7 +532,7 @@ int ArmInterp::ldmia(uint32_t opcode) { // LDMIA Rn, <Rlist>
 
     // Handle pipelining and THUMB switching
     if (~opcode & BIT(15)) return m + (m < 2);
-    cpsr |= (*registers[15] & 0x1) << 5;
+    if (core.cp15.loadInterworking(id)) cpsr |= (*registers[15] & 0x1) << 5;
     flushPipeline();
     return m + 4;
 }
@@ -543,7 +543,7 @@ int ArmInterp::stmia(uint32_t opcode) { // STMIA Rn, <Rlist>
     uint32_t op0 = *registers[(opcode >> 16) & 0xF];
     for (int i = 0; i < 16; i++) {
         if (~opcode & BIT(i)) continue;
-        core.cp15.write<uint32_t>(id, op0, *registers[i]);
+        core.cp15.write<uint32_t>(id, op0, *registers[i] + ((id == ARM9 && i == 15) ? 4 : 0));
         op0 += 4;
     }
     return m + (m < 2);
@@ -561,7 +561,7 @@ int ArmInterp::ldmdb(uint32_t opcode) { // LDMDB Rn, <Rlist>
 
     // Handle pipelining and THUMB switching
     if (~opcode & BIT(15)) return m + (m < 2);
-    cpsr |= (*registers[15] & 0x1) << 5;
+    if (core.cp15.loadInterworking(id)) cpsr |= (*registers[15] & 0x1) << 5;
     flushPipeline();
     return m + 4;
 }
@@ -572,7 +572,7 @@ int ArmInterp::stmdb(uint32_t opcode) { // STMDB Rn, <Rlist>
     uint32_t op0 = *registers[(opcode >> 16) & 0xF] - (m << 2);
     for (int i = 0; i < 16; i++) {
         if (~opcode & BIT(i)) continue;
-        core.cp15.write<uint32_t>(id, op0, *registers[i]);
+        core.cp15.write<uint32_t>(id, op0, *registers[i] + ((id == ARM9 && i == 15) ? 4 : 0));
         op0 += 4;
     }
     return m + (m < 2);
@@ -589,7 +589,7 @@ int ArmInterp::ldmib(uint32_t opcode) { // LDMIB Rn, <Rlist>
 
     // Handle pipelining and THUMB switching
     if (~opcode & BIT(15)) return m + (m < 2);
-    cpsr |= (*registers[15] & 0x1) << 5;
+    if (core.cp15.loadInterworking(id)) cpsr |= (*registers[15] & 0x1) << 5;
     flushPipeline();
     return m + 4;
 }
@@ -600,7 +600,7 @@ int ArmInterp::stmib(uint32_t opcode) { // STMIB Rn, <Rlist>
     uint32_t op0 = *registers[(opcode >> 16) & 0xF];
     for (int i = 0; i < 16; i++) {
         if (~opcode & BIT(i)) continue;
-        core.cp15.write<uint32_t>(id, op0 += 4, *registers[i]);
+        core.cp15.write<uint32_t>(id, op0 += 4, *registers[i] + ((id == ARM9 && i == 15) ? 4 : 0));
     }
     return m + (m < 2);
 }
@@ -621,7 +621,7 @@ int ArmInterp::ldmdaW(uint32_t opcode) { // LDMDA Rn!, <Rlist>
 
     // Handle pipelining and THUMB switching
     if (~opcode & BIT(15)) return m + (m < 2);
-    cpsr |= (*registers[15] & 0x1) << 5;
+    if (core.cp15.loadInterworking(id)) cpsr |= (*registers[15] & 0x1) << 5;
     flushPipeline();
     return m + 4;
 }
@@ -633,7 +633,7 @@ int ArmInterp::stmdaW(uint32_t opcode) { // STMDA Rn!, <Rlist>
     uint32_t address = *registers[op0] - (m << 2);
     for (int i = 0; i < 16; i++) {
         if (~opcode & BIT(i)) continue;
-        core.cp15.write<uint32_t>(id, address += 4, *registers[i]);
+        core.cp15.write<uint32_t>(id, address += 4, *registers[i] + ((id == ARM9 && i == 15) ? 4 : 0));
     }
     *registers[op0] = address - (m << 2);
     return m + (m < 2);
@@ -656,7 +656,7 @@ int ArmInterp::ldmiaW(uint32_t opcode) { // LDMIA Rn!, <Rlist>
 
     // Handle pipelining and THUMB switching
     if (~opcode & BIT(15)) return m + (m < 2);
-    cpsr |= (*registers[15] & 0x1) << 5;
+    if (core.cp15.loadInterworking(id)) cpsr |= (*registers[15] & 0x1) << 5;
     flushPipeline();
     return m + 4;
 }
@@ -668,7 +668,7 @@ int ArmInterp::stmiaW(uint32_t opcode) { // STMIA Rn!, <Rlist>
     uint32_t address = *registers[op0];
     for (int i = 0; i < 16; i++) {
         if (~opcode & BIT(i)) continue;
-        core.cp15.write<uint32_t>(id, address, *registers[i]);
+        core.cp15.write<uint32_t>(id, address, *registers[i] + ((id == ARM9 && i == 15) ? 4 : 0));
         address += 4;
     }
     *registers[op0] = address;
@@ -692,7 +692,7 @@ int ArmInterp::ldmdbW(uint32_t opcode) { // LDMDB Rn!, <Rlist>
 
     // Handle pipelining and THUMB switching
     if (~opcode & BIT(15)) return m + (m < 2);
-    cpsr |= (*registers[15] & 0x1) << 5;
+    if (core.cp15.loadInterworking(id)) cpsr |= (*registers[15] & 0x1) << 5;
     flushPipeline();
     return m + 4;
 }
@@ -704,7 +704,7 @@ int ArmInterp::stmdbW(uint32_t opcode) { // STMDB Rn!, <Rlist>
     uint32_t address = *registers[op0] - (m << 2);
     for (int i = 0; i < 16; i++) {
         if (~opcode & BIT(i)) continue;
-        core.cp15.write<uint32_t>(id, address, *registers[i]);
+        core.cp15.write<uint32_t>(id, address, *registers[i] + ((id == ARM9 && i == 15) ? 4 : 0));
         address += 4;
     }
     *registers[op0] = address - (m << 2);
@@ -727,7 +727,7 @@ int ArmInterp::ldmibW(uint32_t opcode) { // LDMIB Rn!, <Rlist>
 
     // Handle pipelining and THUMB switching
     if (~opcode & BIT(15)) return m + (m < 2);
-    cpsr |= (*registers[15] & 0x1) << 5;
+    if (core.cp15.loadInterworking(id)) cpsr |= (*registers[15] & 0x1) << 5;
     flushPipeline();
     return m + 4;
 }
@@ -739,7 +739,7 @@ int ArmInterp::stmibW(uint32_t opcode) { // STMIB Rn!, <Rlist>
     uint32_t address = *registers[op0];
     for (int i = 0; i < 16; i++) {
         if (~opcode & BIT(i)) continue;
-        core.cp15.write<uint32_t>(id, address += 4, *registers[i]);
+        core.cp15.write<uint32_t>(id, address += 4, *registers[i] + ((id == ARM9 && i == 15) ? 4 : 0));
     }
     *registers[op0] = address;
     return m + (m < 2);
@@ -769,7 +769,7 @@ int ArmInterp::stmdaU(uint32_t opcode) { // STMDA Rn, <Rlist>^
     uint32_t op0 = *registers[(opcode >> 16) & 0xF] - (m << 2);
     for (int i = 0; i < 16; i++) {
         if (~opcode & BIT(i)) continue;
-        core.cp15.write<uint32_t>(id, op0 += 4, registersUsr[i]);
+        core.cp15.write<uint32_t>(id, op0 += 4, registersUsr[i] + ((id == ARM9 && i == 15) ? 4 : 0));
     }
     return m + (m < 2);
 }
@@ -799,7 +799,7 @@ int ArmInterp::stmiaU(uint32_t opcode) { // STMIA Rn, <Rlist>^
     uint32_t op0 = *registers[(opcode >> 16) & 0xF];
     for (int i = 0; i < 16; i++) {
         if (~opcode & BIT(i)) continue;
-        core.cp15.write<uint32_t>(id, op0, registersUsr[i]);
+        core.cp15.write<uint32_t>(id, op0, registersUsr[i] + ((id == ARM9 && i == 15) ? 4 : 0));
         op0 += 4;
     }
     return m + (m < 2);
@@ -830,7 +830,7 @@ int ArmInterp::stmdbU(uint32_t opcode) { // STMDB Rn, <Rlist>^
     uint32_t op0 = *registers[(opcode >> 16) & 0xF] - (m << 2);
     for (int i = 0; i < 16; i++) {
         if (~opcode & BIT(i)) continue;
-        core.cp15.write<uint32_t>(id, op0, registersUsr[i]);
+        core.cp15.write<uint32_t>(id, op0, registersUsr[i] + ((id == ARM9 && i == 15) ? 4 : 0));
         op0 += 4;
     }
     return m + (m < 2);
@@ -860,7 +860,7 @@ int ArmInterp::stmibU(uint32_t opcode) { // STMIB Rn, <Rlist>^
     uint32_t op0 = *registers[(opcode >> 16) & 0xF];
     for (int i = 0; i < 16; i++) {
         if (~opcode & BIT(i)) continue;
-        core.cp15.write<uint32_t>(id, op0 += 4, registersUsr[i]);
+        core.cp15.write<uint32_t>(id, op0 += 4, registersUsr[i] + ((id == ARM9 && i == 15) ? 4 : 0));
     }
     return m + (m < 2);
 }
@@ -895,7 +895,7 @@ int ArmInterp::stmdaUW(uint32_t opcode) { // STMDA Rn!, <Rlist>^
     uint32_t address = *registers[op0] - (m << 2);
     for (int i = 0; i < 16; i++) {
         if (~opcode & BIT(i)) continue;
-        core.cp15.write<uint32_t>(id, address += 4, registersUsr[i]);
+        core.cp15.write<uint32_t>(id, address += 4, registersUsr[i] + ((id == ARM9 && i == 15) ? 4 : 0));
     }
     *registers[op0] = address - (m << 2);
     return m + (m < 2);
@@ -932,7 +932,7 @@ int ArmInterp::stmiaUW(uint32_t opcode) { // STMIA Rn!, <Rlist>^
     uint32_t address = *registers[op0];
     for (int i = 0; i < 16; i++) {
         if (~opcode & BIT(i)) continue;
-        core.cp15.write<uint32_t>(id, address, registersUsr[i]);
+        core.cp15.write<uint32_t>(id, address, registersUsr[i] + ((id == ARM9 && i == 15) ? 4 : 0));
         address += 4;
     }
     *registers[op0] = address;
@@ -970,7 +970,7 @@ int ArmInterp::stmdbUW(uint32_t opcode) { // STMDB Rn!, <Rlist>^
     uint32_t address = *registers[op0] - (m << 2);
     for (int i = 0; i < 16; i++) {
         if (~opcode & BIT(i)) continue;
-        core.cp15.write<uint32_t>(id, address, registersUsr[i]);
+        core.cp15.write<uint32_t>(id, address, registersUsr[i] + ((id == ARM9 && i == 15) ? 4 : 0));
         address += 4;
     }
     *registers[op0] = address - (m << 2);
@@ -1007,13 +1007,22 @@ int ArmInterp::stmibUW(uint32_t opcode) { // STMIB Rn!, <Rlist>^
     uint32_t address = *registers[op0];
     for (int i = 0; i < 16; i++) {
         if (~opcode & BIT(i)) continue;
-        core.cp15.write<uint32_t>(id, address += 4, registersUsr[i]);
+        core.cp15.write<uint32_t>(id, address += 4, registersUsr[i] + ((id == ARM9 && i == 15) ? 4 : 0));
     }
     *registers[op0] = address;
     return m + (m < 2);
 }
 
 int ArmInterp::msrRc(uint32_t opcode) { // MSR CPSR,Rm
+    // UserMask (DDI0100I A4.1.39): User writes cannot change T, A/I/F or mode.
+    if ((cpsr & 0x1F) == 0x10) {
+        uint32_t mask = 0;
+        for (unsigned i = 0; i < 4; ++i)
+            if (opcode & BIT(16 + i)) mask |= 0xFFu << (i * 8);
+        mask &= id == ARM9 ? 0xF8000000 : 0xF80F0200;
+        cpsr = (cpsr & ~mask) | (*registers[opcode & 0xF] & mask);
+        return 1;
+    }
     // Write the first 8 bits of the status flags, only changing the CPU mode when not in user mode
     uint32_t op1 = *registers[opcode & 0xF];
     if (opcode & BIT(16)) {
@@ -1057,6 +1066,15 @@ int ArmInterp::msrIc(uint32_t opcode) { // MSR CPSR,#i
     uint32_t value = opcode & 0xFF;
     uint8_t shift = (opcode >> 7) & 0x1E;
     uint32_t op1 = ROR32(value, shift);
+
+    if ((cpsr & 0x1F) == 0x10) {
+        uint32_t mask = 0;
+        for (unsigned i = 0; i < 4; ++i)
+            if (opcode & BIT(16 + i)) mask |= 0xFFu << (i * 8);
+        mask &= id == ARM9 ? 0xF8000000 : 0xF80F0200;
+        cpsr = (cpsr & ~mask) | (op1 & mask);
+        return 1;
+    }
 
     // Write the first 8 bits of the status flags, only changing the CPU mode when not in user mode
     if (opcode & BIT(16)) {
@@ -1464,8 +1482,8 @@ int ArmInterp::swp(uint32_t opcode) { // SWP Rd,Rm,[Rn]
         throw;
     }
 
-    // Rotate misaligned reads on ARM9
-    if (id == ARM9 && (op2 & 0x3)) {
+    // Legacy word loads rotate the aligned word (ARM9, or ARM11 U=0).
+    if (core.cp15.legacyUnaligned(id) && (op2 & 0x3)) {
         uint8_t shift = (op2 & 0x3) << 3;
         *op0 = (*op0 << (32 - shift)) | (*op0 >> shift);
     }
@@ -1674,8 +1692,8 @@ int ArmInterp::ldrRegT(uint16_t opcode) { // LDR Rd,[Rb,Ro]
     uint32_t op2 = *registers[(opcode >> 6) & 0x7];
     *op0 = core.cp15.read<uint32_t>(id, op1 += op2);
 
-    // Rotate misaligned reads on ARM9
-    if (id == ARM9 && (op1 & 0x3)) {
+    // Legacy word loads rotate the aligned word (ARM9, or ARM11 U=0).
+    if (core.cp15.legacyUnaligned(id) && (op1 & 0x3)) {
         uint8_t shift = (op1 & 0x3) << 3;
         *op0 = (*op0 << (32 - shift)) | (*op0 >> shift);
     }
@@ -1734,8 +1752,8 @@ int ArmInterp::ldrImm5T(uint16_t opcode) { // LDR Rd,[Rb,#i]
     uint32_t op2 = (opcode >> 4) & 0x7C;
     *op0 = core.cp15.read<uint32_t>(id, op1 += op2);
 
-    // Rotate misaligned reads on ARM9
-    if (id == ARM9 && (op1 & 0x3)) {
+    // Legacy word loads rotate the aligned word (ARM9, or ARM11 U=0).
+    if (core.cp15.legacyUnaligned(id) && (op1 & 0x3)) {
         uint8_t shift = (op1 & 0x3) << 3;
         *op0 = (*op0 << (32 - shift)) | (*op0 >> shift);
     }
@@ -1758,8 +1776,8 @@ int ArmInterp::ldrPcT(uint16_t opcode) { // LDR Rd,[PC,#i]
     uint32_t op2 = (opcode & 0xFF) << 2;
     *op0 = core.cp15.read<uint32_t>(id, op1 += op2);
 
-    // Rotate misaligned reads on ARM9
-    if (id == ARM9 && (op1 & 0x3)) {
+    // Legacy word loads rotate the aligned word (ARM9, or ARM11 U=0).
+    if (core.cp15.legacyUnaligned(id) && (op1 & 0x3)) {
         uint8_t shift = (op1 & 0x3) << 3;
         *op0 = (*op0 << (32 - shift)) | (*op0 >> shift);
     }
@@ -1773,8 +1791,8 @@ int ArmInterp::ldrSpT(uint16_t opcode) { // LDR Rd,[SP,#i]
     uint32_t op2 = (opcode & 0xFF) << 2;
     *op0 = core.cp15.read<uint32_t>(id, op1 += op2);
 
-    // Rotate misaligned reads on ARM9
-    if (id == ARM9 && (op1 & 0x3)) {
+    // Legacy word loads rotate the aligned word (ARM9, or ARM11 U=0).
+    if (core.cp15.legacyUnaligned(id) && (op1 & 0x3)) {
         uint8_t shift = (op1 & 0x3) << 3;
         *op0 = (*op0 << (32 - shift)) | (*op0 >> shift);
     }

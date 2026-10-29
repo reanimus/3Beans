@@ -566,6 +566,13 @@ void Cp15::updateEntry(CpuId id, uint32_t address) {
         map.asid = uint8_t(contextIdRegs[id]);
         if (lockdownRegs[id] & 1) {
             auto& locked = lockedTranslations[id][(lockdownRegs[id] >> 26) & 7];
+            // Retire fragments of the replaced victim only. Invalidating every
+            // translation here makes the next instruction fetch walk again and
+            // overwrite the data entry while P is still set.
+            if (locked.mapping.tag)
+                for (uint32_t page = locked.virtualBase >> 12;
+                     page <= ((locked.virtualBase | ~locked.mask) >> 12); ++page)
+                    mmuMaps[id][page].tag = 0;
             locked.mapping = map;
             locked.mapping.tag = 1;
             locked.mask = (map.attributes & BIT(4)) ?
@@ -573,11 +580,6 @@ void Cp15::updateEntry(CpuId id, uint32_t address) {
                 ((map.descriptor & BIT(18)) ? 0xFF000000 : 0xFFF00000);
             locked.virtualBase = virtualAddress & locked.mask;
             locked.physicalBase = address & locked.mask;
-            // Discard software fragments of the replaced victim. Other locked
-            // entries survive and can repopulate their fragments on demand.
-            mmuInvalidate(id);
-            // Tag wrap clears the software map array; keep the descriptor
-            // staged in the locked slot when rebuilding this fragment.
             map = locked.mapping;
         }
     }
@@ -599,14 +601,14 @@ void Cp15::updateMap9(uint32_t start, uint32_t end) {
         map.write = core.memory.memMap9[address >> 12].write;
         map.memTag = &core.memory.memMap9[address >> 12].tag;
 
-        // Overlay TCM read/write mappings if enabled
+        // ITCM wins writes on overlap, but its load mode passes reads to DTCM.
+        if (address >= dtcmAddr && address < dtcmAddr + dtcmSize) {
+            if (dtcmRead) map.read = &dtcm[(address - dtcmAddr) & 0x3FFF];
+            if (dtcmWrite) map.write = &dtcm[(address - dtcmAddr) & 0x3FFF];
+        }
         if (address < itcmSize) {
             if (itcmRead) map.read = &itcm[address & 0x7FFF];
             if (itcmWrite) map.write = &itcm[address & 0x7FFF];
-        }
-        else if (address >= dtcmAddr && address < dtcmAddr + dtcmSize) {
-            if (dtcmRead) map.read = &dtcm[(address - dtcmAddr) & 0x3FFF];
-            if (dtcmWrite) map.write = &dtcm[(address - dtcmAddr) & 0x3FFF];
         }
     }
 }
@@ -653,6 +655,10 @@ template <typename T> T Cp15::read(CpuId id, uint32_t address, bool forceUser) {
 template <typename T> T Cp15::readImpl(CpuId id, uint32_t address, bool forceUser, bool instruction) {
     const uint32_t faultAddress = modifiedAddress(id, address);
     if (!instruction) checkDataAlignment(id, address, sizeof(T), false);
+    // Lua/debugger ranges retain their byte-addressed view. Alignment and
+    // rotation here describe guest transfers, not host memory inspection.
+    if (id != ARM9 && !instruction && core.arms[id].executingInstruction && !(ctrlRegs[id] & BIT(22)))
+        address &= ~(sizeof(T) - 1);
     if (id != ARM9 && (address & 31) + sizeof(T) > 32) {
         T value = 0;
         for (unsigned i = 0; i < sizeof(T); ++i) value |= T(readImpl<uint8_t>(id, address + i, forceUser, instruction)) << (8 * i);
@@ -723,6 +729,8 @@ template <typename T> void Cp15::write(CpuId id, uint32_t address, T value, bool
 template <typename T> void Cp15::writeImpl(CpuId id, uint32_t address, T value, bool forceUser) {
     const uint32_t faultAddress = modifiedAddress(id, address);
     checkDataAlignment(id, address, sizeof(T), true);
+    if (id != ARM9 && core.arms[id].executingInstruction && !(ctrlRegs[id] & BIT(22)))
+        address &= ~(sizeof(T) - 1);
     if (id != ARM9 && (address & 31) + sizeof(T) > 32) {
         for (unsigned i = 0; i < sizeof(T); ++i) writeImpl<uint8_t>(id, address + i, value >> (8 * i), forceUser);
         return;
@@ -918,6 +926,7 @@ uint32_t Cp15::readReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp, uint8_t opc
             case 0x010000: return ctrlRegs[id]; // Control
             case 0x090100: return dtcmReg; // DTCM base/size
             case 0x090101: return itcmReg; // ITCM size
+            case 0x0D0001: case 0x0D0101: return processId9; // ARM946 process ID aliases
         }
     }
 
@@ -1020,11 +1029,13 @@ void Cp15::writeReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp, uint32_t value
             case 0x070501: return; // Invalidate i-cache line (stub)
             case 0x070601: return; // Invalidate d-cache line (stub)
             case 0x070802: return writeWfi(id, value); // Wait for interrupt
+            case 0x0F0802: return writeWfi(id, value); // ARM946 alternate WFI
             case 0x070A01: return; // Clean d-cache line (stub)
             case 0x070A04: return; // Drain write buffer (stub)
             case 0x070E01: return; // Clean+invalidate d-cache line (stub)
             case 0x090100: return writeDtcm(id, value); // DTCM base/size
             case 0x090101: return writeItcm(id, value); // ITCM size
+            case 0x0D0001: case 0x0D0101: processId9 = value; return;
         }
     }
 

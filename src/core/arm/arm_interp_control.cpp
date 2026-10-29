@@ -212,7 +212,9 @@ int ArmInterp::cps(uint32_t opcode) { // CPS[IE/ID] AIF,#mode
 }
 
 int ArmInterp::cpsT(uint16_t opcode) {
-    if ((opcode & ~BIT(3)) == 0xB650) { // SETEND LE/BE
+    // The complete hardware census aliases all B650-B65F encodings: low
+    // bits [2:0] are ignored, while bit 3 selects endianness.
+    if ((opcode & 0xFFF0) == 0xB650) { // SETEND LE/BE
         if (id == ARM9) return undefinedInstruction();
         cpsr = (cpsr & ~BIT(9)) | ((opcode & BIT(3)) << 6);
         return 1;
