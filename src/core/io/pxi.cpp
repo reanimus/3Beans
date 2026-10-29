@@ -30,9 +30,9 @@ void Pxi::reset() {
 }
 
 uint32_t Pxi::readRecv(bool arm9) {
-    // Ensure the FIFO is enabled
+    // Disabled reads expose the next word without consuming it or setting error.
     if (~pxiCnt[arm9] & BIT(15))
-        return pxiRecv[arm9];
+        return fifos[!arm9].empty() ? pxiRecv[arm9] : fifos[!arm9].front();
 
     // Report an error if the FIFO is empty
     if (pxiCnt[arm9] & BIT(8)) {
@@ -49,14 +49,14 @@ uint32_t Pxi::readRecv(bool arm9) {
         pxiCnt[arm9] |= BIT(8);
         pxiCnt[!arm9] |= BIT(0);
 
-        // Send a send FIFO empty interrupt to the other CPU if enabled
-        if (pxiCnt[!arm9] & BIT(2))
-            core.interrupts.sendInterrupt(arm9 ? ARM11 : ARM9, arm9 ? 0x52 : 13);
     }
     else if (fifos[!arm9].size() == 15) {
         // Clear the full bits if the FIFO is no longer full
         pxiCnt[arm9] &= ~BIT(9);
         pxiCnt[!arm9] &= ~BIT(1);
+        // Hardware signals send-space availability on the full-to-not-full edge.
+        if (pxiCnt[!arm9] & BIT(2))
+            core.interrupts.sendInterrupt(arm9 ? ARM11 : ARM9, arm9 ? 0x52 : 13);
     }
     return pxiRecv[arm9];
 }
@@ -87,7 +87,6 @@ void Pxi::writeSync(bool arm9, uint32_t mask, uint32_t value)
 
 void Pxi::writeCnt(bool arm9, uint16_t mask, uint16_t value) {
     // Check the interrupt conditions before writing to the register
-    bool sendCond = (pxiCnt[arm9] & BIT(0)) && (pxiCnt[arm9] & BIT(2));
     bool recvCond = (~pxiCnt[arm9] & BIT(8)) && (pxiCnt[arm9] & BIT(10));
 
     // Clear this CPU's send FIFO if the clear bit is set
@@ -101,17 +100,12 @@ void Pxi::writeCnt(bool arm9, uint16_t mask, uint16_t value) {
         pxiCnt[!arm9] = (pxiCnt[!arm9] | BIT(8)) & ~BIT(9);
     }
 
+    // Acknowledge only error bits actually covered by this write.
+    if (value & mask & BIT(14)) pxiCnt[arm9] &= ~BIT(14);
+
     // Write to this CPU's PXI_CNT enable bits
     mask &= 0x8404;
     pxiCnt[arm9] = (pxiCnt[arm9] & ~mask) | (value & mask);
-
-    // Acknowledge the error bit if it's set
-    if (value & BIT(14))
-        pxiCnt[arm9] &= ~BIT(14);
-
-    // Trigger a send FIFO empty interrupt if the condition changed to true
-    if (!sendCond && (pxiCnt[arm9] & BIT(0)) && (pxiCnt[arm9] & BIT(2)))
-        core.interrupts.sendInterrupt(arm9 ? ARM9 : ARM11, arm9 ? 13 : 0x52);
 
     // Trigger a receive FIFO not empty interrupt if the condition changed to true
     if (!recvCond && (~pxiCnt[arm9] & BIT(8)) && (pxiCnt[arm9] & BIT(10)))

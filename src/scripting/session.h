@@ -7,9 +7,17 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <stdexcept>
 #include <vector>
 #include "../core/boot_config.h"
 #include "../core/defines.h"
+
+class ScriptHostError : public std::runtime_error {
+  public:
+    enum Kind { File = 6, Boot = 7 };
+    const Kind kind;
+    ScriptHostError(Kind kind, const std::string& message) : std::runtime_error(message), kind(kind) {}
+};
 
 struct lua_State;
 struct lua_Debug;
@@ -32,12 +40,18 @@ class ScriptSession {
     // Execution thread only: also restore hooks before any surviving callbacks run.
     void clearCancel();
     std::function<void(const std::string&)> output;
+    std::function<void(const std::string&)> errorOutput;
     std::function<void(const std::string&, const std::string&)> bufferOutput;
     std::function<void()> changed;
     std::function<void()>* context = nullptr;
     std::string cartPath;
     bool headless;
-    unsigned trapUnhandled = 0;
+    // -1 inherits saved settings; zero is an explicit override.
+    int systemType = -1, unitType = -1;
+    bool copyOnWrite = false;
+    bool trapUnknownRegisters = false;
+    bool cacheDiagnostics = false;
+    unsigned trapUnhandled = TrapArm9 | TrapArm11;
 
     explicit ScriptSession(bool headless = false);
     ~ScriptSession();
@@ -56,6 +70,8 @@ class ScriptSession {
         return !overrides.empty();
     }
     void setTimeout(double seconds);
+    // CLI codes: 1 runtime, 3 script file, 4 deadline, 5 cancellation, 6 asset I/O, 7 boot.
+    int failureCode() const { return error ? errorCode : 0; }
     bool failed() const {
         return error;
     }
@@ -63,8 +79,14 @@ class ScriptSession {
     static std::string absolutePath(const std::string& path);
 
   private:
+    std::shared_ptr<StorageOverlay> storage;
+    int sdCardInserted = -1;
+    bool sdCardWriteProtected = false;
     lua_State* lua = nullptr;
     bool paused = true, error = false;
+    int errorCode = 1;
+    bool powerNotified = false;
+    std::string handlePowerRequest();
     unsigned callbackDepth = 0;
     int nextId = 1, stepCpu = -1;
     bool stepDone = false;
@@ -104,6 +126,8 @@ class ScriptSession {
     std::map<int, Point> points;
     std::map<int, Buffer> buffers;
     std::vector<Access> accesses;
+    std::vector<DmaAccess> dmaAccesses;
+    bool dmaOverflow = false;
 
     std::vector<int> interruptedThreads;
     void restoreInterruptHooks();
@@ -131,9 +155,14 @@ class ScriptSession {
         frameCycles,
         frequency,
         getCPU,
+        getCacheIssues,
         getKey,
         getKeys,
         getPaths,
+        getPowerRequest,
+        getSdCardState,
+        injectSdFault,
+        queueCaptureFrame,
         getX,
         getY,
         loadFile,
@@ -143,6 +172,7 @@ class ScriptSession {
         name,
         pause,
         pressHome,
+        pressPower,
         pressScreen,
         print,
         read16,
@@ -151,6 +181,7 @@ class ScriptSession {
         readRange,
         readRegister,
         releaseHome,
+        releasePower,
         releaseLStick,
         releaseScreen,
         remove,
@@ -160,6 +191,8 @@ class ScriptSession {
         runFrame,
         screenshot,
         setBreakpoint,
+        setCacheDiagnostics,
+        setSdCardState,
         setKeys,
         setLStick,
         setName,
@@ -182,8 +215,9 @@ class ScriptSession {
     int dispatch(Method method, int cpu, int domain);
     static void interrupt(lua_State* L, lua_Debug*);
     bool execute(int loadStatus);
-    bool call(int ref, const Access* access = nullptr, int registration = 0);
+    bool call(int ref, const Access* access = nullptr, int registration = 0, const DmaAccess* dma = nullptr);
     void emit(const std::string& event);
+    void deliverDmaAccesses();
     void attach();
     void refreshHooks();
     bool before(CpuId cpu);
@@ -193,5 +227,6 @@ class ScriptSession {
     void requireOutsideCallback();
     void refreshPipelines();
     void logError(const std::string& message);
+    void logLuaError();
     void publishBuffer(int id);
 };

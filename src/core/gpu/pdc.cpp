@@ -70,7 +70,7 @@ void Pdc::drawScreen(int i, uint32_t *buffer) {
         for (int y = 0; y < 240; y++) {
             for (int x = 0; x < width; x++) {
                 uint32_t address = screenBases[i] + x * pdcFramebufStep[i] + (239 - y) * 4;
-                uint32_t color = core.memory.read<uint32_t>(ARM11A, address);
+                uint32_t color = core.deviceRead<uint32_t>("GPU-PDC", ARM11A, address);
                 uint8_t r = (color >> 24) & 0xFF;
                 uint8_t g = (color >> 16) & 0xFF;
                 uint8_t b = (color >> 8) & 0xFF;
@@ -83,9 +83,9 @@ void Pdc::drawScreen(int i, uint32_t *buffer) {
         for (int y = 0; y < 240; y++) {
             for (int x = 0; x < width; x++) {
                 uint32_t address = screenBases[i] + x * pdcFramebufStep[i] + (239 - y) * 3;
-                uint8_t r = core.memory.read<uint8_t>(ARM11, address + 2);
-                uint8_t g = core.memory.read<uint8_t>(ARM11, address + 1);
-                uint8_t b = core.memory.read<uint8_t>(ARM11, address + 0);
+                uint8_t r = core.deviceRead<uint8_t>("GPU-PDC", ARM11, address + 2);
+                uint8_t g = core.deviceRead<uint8_t>("GPU-PDC", ARM11, address + 1);
+                uint8_t b = core.deviceRead<uint8_t>("GPU-PDC", ARM11, address + 0);
                 buffer[y * 400 + x] = (0xFF << 24) | (b << 16) | (g << 8) | r;
             }
         }
@@ -95,7 +95,7 @@ void Pdc::drawScreen(int i, uint32_t *buffer) {
         for (int y = 0; y < 240; y++) {
             for (int x = 0; x < width; x++) {
                 uint32_t address = screenBases[i] + x * pdcFramebufStep[i] + (239 - y) * 2;
-                uint16_t color = core.memory.read<uint16_t>(ARM11, address);
+                uint16_t color = core.deviceRead<uint16_t>("GPU-PDC", ARM11, address);
                 uint8_t r = ((color >> 11) & 0x1F) * 255 / 31;
                 uint8_t g = ((color >> 5) & 0x3F) * 255 / 63;
                 uint8_t b = ((color >> 0) & 0x1F) * 255 / 31;
@@ -108,7 +108,7 @@ void Pdc::drawScreen(int i, uint32_t *buffer) {
         for (int y = 0; y < 240; y++) {
             for (int x = 0; x < width; x++) {
                 uint32_t address = screenBases[i] + x * pdcFramebufStep[i] + (239 - y) * 2;
-                uint16_t color = core.memory.read<uint16_t>(ARM11, address);
+                uint16_t color = core.deviceRead<uint16_t>("GPU-PDC", ARM11, address);
                 uint8_t r = ((color >> 11) & 0x1F) * 255 / 31;
                 uint8_t g = ((color >> 6) & 0x1F) * 255 / 31;
                 uint8_t b = ((color >> 1) & 0x1F) * 255 / 31;
@@ -121,7 +121,7 @@ void Pdc::drawScreen(int i, uint32_t *buffer) {
         for (int y = 0; y < 240; y++) {
             for (int x = 0; x < width; x++) {
                 uint32_t address = screenBases[i] + x * pdcFramebufStep[i] + (239 - y) * 2;
-                uint16_t color = core.memory.read<uint16_t>(ARM11, address);
+                uint16_t color = core.deviceRead<uint16_t>("GPU-PDC", ARM11, address);
                 uint8_t r = ((color >> 12) & 0xF) * 255 / 15;
                 uint8_t g = ((color >> 8) & 0xF) * 255 / 15;
                 uint8_t b = ((color >> 4) & 0xF) * 255 / 15;
@@ -159,13 +159,34 @@ void Pdc::writeLcdPwm(int i, uint32_t mask, uint32_t value) {
     lcdPwm[i] = (lcdPwm[i] & ~mask) | (value & mask);
 }
 
+void Pdc::endVblank(int i) {
+    pdcFramebufSelAck[i] &= ~BIT(17);
+    core.interrupts.setInputLevel(0x2A + i, irqAsserted(i));
+}
+
 void Pdc::drawFrame() {
-    // Trigger PDC interrupts at V-blank if not disabled
-    // TODO: handle timings for different modes properly
-    if (((pdcInterruptType[0] >> 8) & 0x7) != 0x7)
-        core.interrupts.sendInterrupt(ARM11, 0x2A);
-    if (((pdcInterruptType[1] >> 8) & 0x7) != 0x7)
-        core.interrupts.sendInterrupt(ARM11, 0x2B);
+    // Frame-based VBlank approximation. HBlank/error masks do not enable VBlank.
+    // Timing registers are retained but do not yet drive the scanout scheduler.
+    for (int i = 0; i < 2; ++i) {
+        // The normal PDC mode is periodic, not a sticky source that requires
+        // a peripheral ack for every frame. End the previous IRQ area even
+        // when a caller generates a frame without advancing the scheduler.
+        core.cancel(Task(PDC0_END_VBLANK + i));
+        endVblank(i);
+        if (!(pdcInterruptType[i] & BIT(0))) continue;
+        pdcFramebufSelAck[i] = (pdcFramebufSelAck[i] & ~BIT(4)) |
+            ((pdcFramebufSelAck[i] & BIT(0)) << 4) | BIT(17);
+        core.interrupts.setInputLevel(0x2A + i, irqAsserted(i));
+        // Approximate the programmed vertical IRQ area within the fixed
+        // 60-Hz frame. Presets use V total 413 and range 402..406; zeroed
+        // timing keeps a one-line window for the existing default model.
+        unsigned total = pdcTiming[i][0x24 / 4] & 0xFFFF;
+        if (!total) total = 413;
+        unsigned range = pdcTiming[i][0x40 / 4];
+        unsigned start = (range & 0xFFFF) % total, end = (range >> 16) % total;
+        unsigned width = std::max(1U, (end + total - start) % total);
+        core.schedule(Task(PDC0_END_VBLANK + i), ((268111856ULL / 60) * width + total - 1) / total);
+    }
 
     // Retain one shared snapshot for screenshots; do not copy pixels per vblank.
     // Synchronize only frames that we actually capture (including reused buffers).
@@ -206,13 +227,38 @@ void Pdc::writeInterruptType(int i, uint32_t mask, uint32_t value) {
     // Write to a screen's PDC_INTERRUPT_TYPE register
     mask &= 0x10701;
     pdcInterruptType[i] = (pdcInterruptType[i] & ~mask) | (value & mask);
+    core.interrupts.setInputLevel(0x2A + i, irqAsserted(i));
 }
 
 void Pdc::writeFramebufSelAck(int i, uint32_t mask, uint32_t value) {
     // Write to a screen's PDC_FRAMEBUF_SEL_ACK register
-    // TODO: handle bits other than buffer select?
+    // IRQ status is write-one-to-clear; current buffer is read-only.
+    pdcFramebufSelAck[i] &= ~(mask & value & 0x70000);
+    // FIFO reset has no effect in the frame-based renderer.
     mask &= 0x1;
     pdcFramebufSelAck[i] = (pdcFramebufSelAck[i] & ~mask) | (value & mask);
+    core.interrupts.setInputLevel(0x2A + i, irqAsserted(i));
+}
+
+void Pdc::writeTiming(int i, int reg, uint32_t mask, uint32_t value) {
+    if (reg == 0x48 / 4) mask &= 0x101; // Sync disables
+    if (reg == 0x4C / 4) mask &= 0xFFFFFF; // Overscan color
+    pdcTiming[i][reg] = (pdcTiming[i][reg] & ~mask) | (value & mask);
+}
+
+void Pdc::writeLutIndex(int i, uint32_t mask, uint32_t value) {
+    pdcLutIndex[i] = (pdcLutIndex[i] & ~mask) | (value & mask);
+}
+
+void Pdc::writeLutData(int i, uint32_t mask, uint32_t value) {
+    uint32_t &entry = pdcLut[i][pdcLutIndex[i]++];
+    mask &= 0xFFFFFF;
+    entry = (entry & ~mask) | (value & mask);
+}
+
+void Pdc::writeFramebufRt(int i, int buffer, uint32_t mask, uint32_t value) {
+    mask &= 0xFFFFFFF0;
+    pdcFramebufRt[i][buffer] = (pdcFramebufRt[i][buffer] & ~mask) | (value & mask);
 }
 
 void Pdc::writeFramebufStep(int i, uint32_t mask, uint32_t value) {

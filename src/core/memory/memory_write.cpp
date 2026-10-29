@@ -24,6 +24,8 @@ template void Memory::ioWrite(CpuId, uint32_t, uint16_t);
 template void Memory::ioWrite(CpuId, uint32_t, uint32_t);
 
 template <typename T> void Memory::ioWrite(CpuId id, uint32_t address, T value) {
+    const CpuId accessCpu = id;
+    const uint32_t accessAddress = address;
     // Fixed MPCore CPU-interface aliases select cores 0-3, independent of the
     // caller. Homebrew uses these to initialize the interrupt controller.
     if (id != ARM9 && address >= 0x17E00200 && address < 0x17E00600) {
@@ -35,11 +37,31 @@ template <typename T> void Memory::ioWrite(CpuId id, uint32_t address, T value) 
     if (id != ARM9 && (address >> 12) == 0x10203)
         address &= 0xFFFFF03F;
 
+    // GPU write-only mirrors retain the low 14 address bits. Canonicalize
+    // before applying the external control/copy register aliases.
+    if (id != ARM9 && address >= 0x10404000 && address < 0x10420000)
+        address = 0x10400000 | (address & 0x3FFF);
+    if (id != ARM9 && ((address >= 0x10400100 && address < 0x10400400) ||
+                      (address >= 0x10400D00 && address < 0x10401000))) address &= ~0x300U;
+
+    // Packed camera input has the same 128-byte FIFO window as the planar ports.
+    if (id != ARM9 && ((address >= 0x10302180 && address < 0x10302200) ||
+                      (address >= 0x10332180 && address < 0x10332200))) address &= ~0x7CU;
+
     // Write a value to one or more I/O registers
     for (uint32_t i = 0; i < sizeof(T);) {
         uint32_t base = address + i, size;
         uint32_t mask = (1ULL << ((sizeof(T) - i) << 3)) - 1;
         uint32_t data = value >> (i << 3);
+
+        // LGYFB_SIZE replicates halfword stores into both halves (GBATEK).
+        uint32_t legacyMask = mask << ((base & 3) * 8), legacyData = data << ((base & 3) * 8);
+        if (sizeof(T) == 2 && ((base & ~0x1000U) == 0x10110004 || (base & ~0x1000U) == 0x10110006)) {
+            legacyMask = UINT32_MAX; legacyData = uint32_t(uint16_t(data)) * 0x10001;
+        }
+        if (core.legacy.writeRegister(id, base & ~3U, legacyMask, legacyData)) {
+            base &= 3; size = 4; goto next;
+        }
 
         // Check registers that are shared between CPUs
         switch (base) {
@@ -378,6 +400,17 @@ template <typename T> void Memory::ioWrite(CpuId id, uint32_t address, T value) 
             DEF_IO16(0x1013201C, core.y2rs[1].writeOffsetG(IO_PARAMS)) // Y2R1_OFFSET_G
             DEF_IO16(0x1013201E, core.y2rs[1].writeOffsetB(IO_PARAMS)) // Y2R1_OFFSET_B
             DEF_IO16(0x10132020, core.y2rs[1].writeAlpha(IO_PARAMS)) // Y2R1_ALPHA
+            DEF_IO16(0x10147000, (void)0) // GPIO_DATA0
+            DEF_IO08(0x10147010, core.input.writeGpioData(Input::GPIO2, IO_PARAMS)) // GPIO_GPIO2_DATA
+            DEF_IO08(0x10147011, core.input.writeGpioDirection(Input::GPIO2, IO_PARAMS)) // GPIO_GPIO2_DIRECTION
+            DEF_IO08(0x10147012, core.input.writeGpioEdge(Input::GPIO2, IO_PARAMS)) // GPIO_GPIO2_EDGE
+            DEF_IO08(0x10147013, core.input.writeGpioEnable(Input::GPIO2, IO_PARAMS)) // GPIO_GPIO2_ENABLE
+            DEF_IO16(0x10147020, core.input.writeGpioData(Input::GPIO3, IO_PARAMS)) // GPIO_GPIO3_DATA
+            DEF_IO16(0x10147022, core.input.writeGpioDirection(Input::GPIO3, IO_PARAMS)) // GPIO_GPIO3_DIRECTION
+            DEF_IO16(0x10147024, core.input.writeGpioEdge(Input::GPIO3, IO_PARAMS)) // GPIO_GPIO3_EDGE
+            DEF_IO16(0x10147026, core.input.writeGpioEnable(Input::GPIO3, IO_PARAMS)) // GPIO_GPIO3_ENABLE
+            DEF_IO16(0x10147014, core.input.writeGpioFixedOutput(0, IO_PARAMS)) // GPIO_FIXED_OUTPUT0
+            DEF_IO16(0x10147028, core.input.writeGpioFixedOutput(1, IO_PARAMS)) // GPIO_FIXED_OUTPUT1
             DEF_IO08(0x10140000, writeCfg11Wram32kCode(0, IO_PARAMS8)) // CFG11_WRAM_32K_CODE0
             DEF_IO08(0x10140001, writeCfg11Wram32kCode(1, IO_PARAMS8)) // CFG11_WRAM_32K_CODE1
             DEF_IO08(0x10140002, writeCfg11Wram32kCode(2, IO_PARAMS8)) // CFG11_WRAM_32K_CODE2
@@ -394,6 +427,8 @@ template <typename T> void Memory::ioWrite(CpuId id, uint32_t address, T value) 
             DEF_IO08(0x1014000D, writeCfg11Wram32kData(5, IO_PARAMS8)) // CFG11_WRAM_32K_DATA5
             DEF_IO08(0x1014000E, writeCfg11Wram32kData(6, IO_PARAMS8)) // CFG11_WRAM_32K_DATA6
             DEF_IO08(0x1014000F, writeCfg11Wram32kData(7, IO_PARAMS8)) // CFG11_WRAM_32K_DATA7
+            DEF_IO32(0x10140100, writeCfg11NullpageCnt(IO_PARAMS)) // CFG11_NULLPAGE_CNT
+            DEF_IO32(0x10140410, writeCfg11CdmaPeripherals(IO_PARAMS)) // CFG11_CDMA_PERIPHERALS
             DEF_IO32(0x10140420, writeCfg11BrOverlayCnt(IO_PARAMS)) // CFG11_BR_OVERLAY_CNT
             DEF_IO32(0x10140424, writeCfg11BrOverlayVal(IO_PARAMS)) // CFG11_BR_OVERLAY_VAL
             DEF_IO32(0x10141200, core.gpu.writeCfg11GpuCnt(IO_PARAMS)) // CFG11_GPU_CNT
@@ -408,12 +443,12 @@ template <typename T> void Memory::ioWrite(CpuId id, uint32_t address, T value) 
             DEF_IO32(0x10142818, core.input.writeSpiFifoIntMask(IO_PARAMS)) // SPIBUS1_FIFO_INT_MASK
             DEF_IO32(0x1014281C, core.input.writeSpiFifoIntStat(IO_PARAMS)) // SPIBUS1_FIFO_INT_STAT
             DEF_IO08(0x10144000, core.i2c.writeBusData(1, IO_PARAMS8)) // I2C_BUS1_DATA
-            DEF_IO08(0x10144001, core.i2c.writeBusCnt(1, IO_PARAMS8)) // I2C_BUS1_CNT
+            DEF_IO08(0x10144001, core.i2c.writeBusCnt(1, IO_PARAMS8, id)) // I2C_BUS1_CNT
             DEF_IO32(0x10145000, core.csnd.writeSndexcnt(IO_PARAMS)) // CODEC_SNDEXCNT
             DEF_IO08(0x10148000, core.i2c.writeBusData(2, IO_PARAMS8)) // I2C_BUS2_DATA
-            DEF_IO08(0x10148001, core.i2c.writeBusCnt(2, IO_PARAMS8)) // I2C_BUS2_CNT
+            DEF_IO08(0x10148001, core.i2c.writeBusCnt(2, IO_PARAMS8, id)) // I2C_BUS2_CNT
             DEF_IO08(0x10161000, core.i2c.writeBusData(0, IO_PARAMS8)) // I2C_BUS0_DATA
-            DEF_IO08(0x10161001, core.i2c.writeBusCnt(0, IO_PARAMS8)) // I2C_BUS0_CNT
+            DEF_IO08(0x10161001, core.i2c.writeBusCnt(0, IO_PARAMS8, id)) // I2C_BUS0_CNT
             DEF_IO32(0x10163000, core.pxi.writeSync(0, IO_PARAMS)) // PXI_SYNC11
             DEF_IO32(0x10163004, core.pxi.writeCnt(0, IO_PARAMS)) // PXI_CNT11
             DEF_IO32(0x10163008, core.pxi.writeSend(0, IO_PARAMS)) // PXI_SEND11
@@ -470,6 +505,7 @@ template <typename T> void Memory::ioWrite(CpuId id, uint32_t address, T value) 
                 DEF_IO32(0x10301038, core.shas[0].writeFifo(IO_PARAMS)) // SHA0_FIFO
                 DEF_IO32(0x1030103C, core.shas[0].writeFifo(IO_PARAMS)) // SHA0_FIFO
                 DEF_IO32(0x10302000, core.y2rs[0].writeInputY(IO_PARAMS)) // Y2R0_INPUT_Y
+                DEF_IO32(0x10302180, core.y2rs[0].writeInputYuyv(IO_PARAMS)) // Y2R0_INPUT_YUYV
                 DEF_IO32(0x10302004, core.y2rs[0].writeInputY(IO_PARAMS)) // Y2R0_INPUT_Y
                 DEF_IO32(0x10302008, core.y2rs[0].writeInputY(IO_PARAMS)) // Y2R0_INPUT_Y
                 DEF_IO32(0x1030200C, core.y2rs[0].writeInputY(IO_PARAMS)) // Y2R0_INPUT_Y
@@ -566,6 +602,7 @@ template <typename T> void Memory::ioWrite(CpuId id, uint32_t address, T value) 
                 DEF_IO32(0x10302178, core.y2rs[0].writeInputV(IO_PARAMS)) // Y2R0_INPUT_V
                 DEF_IO32(0x1030217C, core.y2rs[0].writeInputV(IO_PARAMS)) // Y2R0_INPUT_V
                 DEF_IO32(0x10332000, core.y2rs[1].writeInputY(IO_PARAMS)) // Y2R1_INPUT_Y
+                DEF_IO32(0x10332180, core.y2rs[1].writeInputYuyv(IO_PARAMS)) // Y2R1_INPUT_YUYV
                 DEF_IO32(0x10332004, core.y2rs[1].writeInputY(IO_PARAMS)) // Y2R1_INPUT_Y
                 DEF_IO32(0x10332008, core.y2rs[1].writeInputY(IO_PARAMS)) // Y2R1_INPUT_Y
                 DEF_IO32(0x1033200C, core.y2rs[1].writeInputY(IO_PARAMS)) // Y2R1_INPUT_Y
@@ -670,12 +707,71 @@ template <typename T> void Memory::ioWrite(CpuId id, uint32_t address, T value) 
                 DEF_IO32(0x10400024, core.gpu.writeFillDstEnd(1, IO_PARAMS)) // GPU_FILL1_DST_END
                 DEF_IO32(0x10400028, core.gpu.writeFillData(1, IO_PARAMS)) // GPU_FILL1_DATA
                 DEF_IO32(0x1040002C, core.gpu.writeFillCnt(1, IO_PARAMS)) // GPU_FILL1_CNT
+                DEF_IO32(0x10400034, (void)0) // PSC_IRQ_STAT (read-only)
+                DEF_IO32(0x10400400, core.pdc.writeTiming(0, 0x0, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x10400404, core.pdc.writeTiming(0, 0x1, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x10400408, core.pdc.writeTiming(0, 0x2, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x1040040C, core.pdc.writeTiming(0, 0x3, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x10400410, core.pdc.writeTiming(0, 0x4, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x10400414, core.pdc.writeTiming(0, 0x5, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x10400418, core.pdc.writeTiming(0, 0x6, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x1040041C, core.pdc.writeTiming(0, 0x7, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x10400420, core.pdc.writeTiming(0, 0x8, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x10400424, core.pdc.writeTiming(0, 0x9, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x10400428, core.pdc.writeTiming(0, 0xA, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x1040042C, core.pdc.writeTiming(0, 0xB, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x10400430, core.pdc.writeTiming(0, 0xC, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x10400434, core.pdc.writeTiming(0, 0xD, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x10400438, core.pdc.writeTiming(0, 0xE, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x1040043C, core.pdc.writeTiming(0, 0xF, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x10400440, core.pdc.writeTiming(0, 0x10, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x10400444, core.pdc.writeTiming(0, 0x11, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x10400448, core.pdc.writeTiming(0, 0x12, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x1040044C, core.pdc.writeTiming(0, 0x13, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x1040045C, core.pdc.writeTiming(0, 0x17, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x10400460, core.pdc.writeTiming(0, 0x18, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x10400464, core.pdc.writeTiming(0, 0x19, IO_PARAMS)) // PDC0 timing/state
+                DEF_IO32(0x10400450, (void)0) // PDC0 beam counter (not yet timed)
+                DEF_IO32(0x10400454, (void)0) // PDC0 beam counter (not yet timed)
+                DEF_IO32(0x10400480, core.pdc.writeLutIndex(0, IO_PARAMS)) // PDC0 LUT
+                DEF_IO32(0x10400484, core.pdc.writeLutData(0, IO_PARAMS)) // PDC0 LUT
+                DEF_IO32(0x10400494, core.pdc.writeFramebufRt(0, 0, IO_PARAMS)) // PDC0 framebuffer B
+                DEF_IO32(0x10400498, core.pdc.writeFramebufRt(0, 1, IO_PARAMS)) // PDC0 framebuffer B
                 DEF_IO32(0x10400468, core.pdc.writeFramebufLt0(0, IO_PARAMS)) // PDC0_FRAMEBUF_LT0
                 DEF_IO32(0x1040046C, core.pdc.writeFramebufLt1(0, IO_PARAMS)) // PDC0_FRAMEBUF_LT1
                 DEF_IO32(0x10400470, core.pdc.writeFramebufFormat(0, IO_PARAMS)) // PDC0_FRAMEBUF_FORMAT
                 DEF_IO32(0x10400474, core.pdc.writeInterruptType(0, IO_PARAMS)) // PDC0_INTERRUPT_TYPE
                 DEF_IO32(0x10400478, core.pdc.writeFramebufSelAck(0, IO_PARAMS)) // PDC0_FRAMEBUF_SEL_ACK
                 DEF_IO32(0x10400490, core.pdc.writeFramebufStep(0, IO_PARAMS)) // PDC0_FRAMEBUF_STEP
+                DEF_IO32(0x10400500, core.pdc.writeTiming(1, 0x0, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x10400504, core.pdc.writeTiming(1, 0x1, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x10400508, core.pdc.writeTiming(1, 0x2, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x1040050C, core.pdc.writeTiming(1, 0x3, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x10400510, core.pdc.writeTiming(1, 0x4, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x10400514, core.pdc.writeTiming(1, 0x5, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x10400518, core.pdc.writeTiming(1, 0x6, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x1040051C, core.pdc.writeTiming(1, 0x7, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x10400520, core.pdc.writeTiming(1, 0x8, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x10400524, core.pdc.writeTiming(1, 0x9, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x10400528, core.pdc.writeTiming(1, 0xA, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x1040052C, core.pdc.writeTiming(1, 0xB, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x10400530, core.pdc.writeTiming(1, 0xC, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x10400534, core.pdc.writeTiming(1, 0xD, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x10400538, core.pdc.writeTiming(1, 0xE, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x1040053C, core.pdc.writeTiming(1, 0xF, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x10400540, core.pdc.writeTiming(1, 0x10, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x10400544, core.pdc.writeTiming(1, 0x11, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x10400548, core.pdc.writeTiming(1, 0x12, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x1040054C, core.pdc.writeTiming(1, 0x13, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x1040055C, core.pdc.writeTiming(1, 0x17, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x10400560, core.pdc.writeTiming(1, 0x18, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x10400564, core.pdc.writeTiming(1, 0x19, IO_PARAMS)) // PDC1 timing/state
+                DEF_IO32(0x10400550, (void)0) // PDC1 beam counter (not yet timed)
+                DEF_IO32(0x10400554, (void)0) // PDC1 beam counter (not yet timed)
+                DEF_IO32(0x10400580, core.pdc.writeLutIndex(1, IO_PARAMS)) // PDC1 LUT
+                DEF_IO32(0x10400584, core.pdc.writeLutData(1, IO_PARAMS)) // PDC1 LUT
+                DEF_IO32(0x10400594, core.pdc.writeFramebufRt(1, 0, IO_PARAMS)) // PDC1 framebuffer B
+                DEF_IO32(0x10400598, core.pdc.writeFramebufRt(1, 1, IO_PARAMS)) // PDC1 framebuffer B
                 DEF_IO32(0x10400568, core.pdc.writeFramebufLt0(1, IO_PARAMS)) // PDC1_FRAMEBUF_LT0
                 DEF_IO32(0x1040056C, core.pdc.writeFramebufLt1(1, IO_PARAMS)) // PDC1_FRAMEBUF_LT1
                 DEF_IO32(0x10400570, core.pdc.writeFramebufFormat(1, IO_PARAMS)) // PDC1_FRAMEBUF_FORMAT
@@ -1054,8 +1150,12 @@ template <typename T> void Memory::ioWrite(CpuId id, uint32_t address, T value) 
                 DEF_IO32(0x10401B6C, core.gpu.writeVshDescData(IO_PARAMS)) // GPU_VSH_DESC_DATA
                 DEF_IO32(0x10401B70, core.gpu.writeVshDescData(IO_PARAMS)) // GPU_VSH_DESC_DATA
                 DEF_IO32(0x10401B74, core.gpu.writeVshDescData(IO_PARAMS)) // GPU_VSH_DESC_DATA
+                DEF_IO32(0x17E00000, core.interrupts.writeMpScuControl(id, IO_PARAMS)) // MP_SCU_CONTROL
+                DEF_IO32(0x17E00004, (void)0) // MP_SCU_CONFIG (read-only)
+                DEF_IO32(0x17E0000C, (void)0) // MP_SCU_INVALIDATE_ALL (no duplicate tags)
                 DEF_IO32(0x17E00100, core.interrupts.writeMpIle(id, IO_PARAMS)) // MP_ILE
                 DEF_IO32(0x17E00104, core.interrupts.writeMpPrioMask(id, IO_PARAMS)) // MP_PRIO_MASK
+                DEF_IO32(0x17E00108, core.interrupts.writeMpBinary(id, IO_PARAMS)) // MP_BINARY
                 DEF_IO32(0x17E00110, core.interrupts.writeMpEoi(id, IO_PARAMS)) // MP_EOI
                 DEF_IO32(0x17E00600, core.timers.writeMpReload(id, 0, IO_PARAMS)) // MP_RELOAD0
                 DEF_IO32(0x17E00604, core.timers.writeMpCounter(id, 0, IO_PARAMS)) // MP_COUNTER0
@@ -1097,6 +1197,26 @@ template <typename T> void Memory::ioWrite(CpuId id, uint32_t address, T value) 
                 DEF_IO32(0x17E00A24, core.timers.writeMpCounter(ARM11D, 1, IO_PARAMS)) // MP3_COUNTER1
                 DEF_IO32(0x17E00A28, core.timers.writeMpTmcnt(ARM11D, 1, IO_PARAMS)) // MP3_TMCNT1
                 DEF_IO32(0x17E00A2C, core.timers.writeMpTmirq(ARM11D, 1, IO_PARAMS)) // MP3_TMIRQ1
+                DEF_IO32(0x17E01D00, (void)0) // MP_LINE0 (read-only)
+                DEF_IO32(0x17E01D04, (void)0) // MP_LINE1 (read-only)
+                DEF_IO32(0x17E01D08, (void)0) // MP_LINE2 (read-only)
+                DEF_IO32(0x17E01D0C, (void)0) // MP_LINE3 (read-only)
+                DEF_IO32(0x17E01C00, core.interrupts.writeMpConfig(id, 0, IO_PARAMS)) // MP_CONFIG0
+                DEF_IO32(0x17E01C04, core.interrupts.writeMpConfig(id, 1, IO_PARAMS)) // MP_CONFIG1
+                DEF_IO32(0x17E01C08, core.interrupts.writeMpConfig(id, 2, IO_PARAMS)) // MP_CONFIG2
+                DEF_IO32(0x17E01C0C, core.interrupts.writeMpConfig(id, 3, IO_PARAMS)) // MP_CONFIG3
+                DEF_IO32(0x17E01C10, core.interrupts.writeMpConfig(id, 4, IO_PARAMS)) // MP_CONFIG4
+                DEF_IO32(0x17E01C14, core.interrupts.writeMpConfig(id, 5, IO_PARAMS)) // MP_CONFIG5
+                DEF_IO32(0x17E01C18, core.interrupts.writeMpConfig(id, 6, IO_PARAMS)) // MP_CONFIG6
+                DEF_IO32(0x17E01C1C, core.interrupts.writeMpConfig(id, 7, IO_PARAMS)) // MP_CONFIG7
+                DEF_IO32(0x17E01C20, core.interrupts.writeMpConfig(id, 8, IO_PARAMS)) // MP_CONFIG8
+                DEF_IO32(0x17E01C24, core.interrupts.writeMpConfig(id, 9, IO_PARAMS)) // MP_CONFIG9
+                DEF_IO32(0x17E01C28, core.interrupts.writeMpConfig(id, 10, IO_PARAMS)) // MP_CONFIG10
+                DEF_IO32(0x17E01C2C, core.interrupts.writeMpConfig(id, 11, IO_PARAMS)) // MP_CONFIG11
+                DEF_IO32(0x17E01C30, core.interrupts.writeMpConfig(id, 12, IO_PARAMS)) // MP_CONFIG12
+                DEF_IO32(0x17E01C34, core.interrupts.writeMpConfig(id, 13, IO_PARAMS)) // MP_CONFIG13
+                DEF_IO32(0x17E01C38, core.interrupts.writeMpConfig(id, 14, IO_PARAMS)) // MP_CONFIG14
+                DEF_IO32(0x17E01C3C, core.interrupts.writeMpConfig(id, 15, IO_PARAMS)) // MP_CONFIG15
                 DEF_IO32(0x17E01000, core.interrupts.writeMpIge(IO_PARAMS)) // MP_IGE
                 DEF_IO32(0x17E01100, core.interrupts.writeMpIeSet(0, IO_PARAMS)) // MP_IE0_SET
                 DEF_IO32(0x17E01104, core.interrupts.writeMpIeSet(1, IO_PARAMS)) // MP_IE1_SET
@@ -1381,6 +1501,7 @@ template <typename T> void Memory::ioWrite(CpuId id, uint32_t address, T value) 
                 DEF_IO32(0x10000200, writeCfg9Extmemcnt9(IO_PARAMS)) // CFG9_EXTMEMCNT9
                 DEF_IO32(0x10001000, core.interrupts.writeIrqIe(IO_PARAMS)) // IRQ_IE
                 DEF_IO32(0x10001004, core.interrupts.writeIrqIf(IO_PARAMS)) // IRQ_IF
+                DEF_IO32(0x10002000, core.ndma.writeGcnt(IO_PARAMS)) // NDMAGCNT
                 DEF_IO32(0x10002004, core.ndma.writeSad(0, IO_PARAMS)) // NDMA0SAD
                 DEF_IO32(0x10002008, core.ndma.writeDad(0, IO_PARAMS)) // NDMA0DAD
                 DEF_IO32(0x1000200C, core.ndma.writeTcnt(0, IO_PARAMS)) // NDMA0TCNT
@@ -1451,6 +1572,13 @@ template <typename T> void Memory::ioWrite(CpuId id, uint32_t address, T value) 
                 DEF_IO16(0x1000600A, core.sdMmcs[0].writeData16Blkcnt(IO_PARAMS)) // SD0_DATA16_BLKCNT
                 DEF_IO32(0x1000601C, core.sdMmcs[0].writeIrqStatus(IO_PARAMS)) // SD0_IRQ_STATUS
                 DEF_IO32(0x10006020, core.sdMmcs[0].writeIrqMask(IO_PARAMS)) // SD0_IRQ_MASK
+                DEF_IO16(0x100060F6, (void)0) // Read-only eMMC write-protect input
+                DEF_IO32(0x100060F8, (void)0) // Fixed eMMC detect input
+                DEF_IO32(0x100060FC, core.sdMmcs[0].writeExtIrqMask(IO_PARAMS))
+                DEF_IO16(0x10006008, core.sdMmcs[0].writeStopAction(IO_PARAMS)) // SD0_StopAction
+                DEF_IO16(0x10006024, core.sdMmcs[0].writeClockCtl(IO_PARAMS)) // SD0_ClockCtl
+                DEF_IO16(0x10006028, core.sdMmcs[0].writeOption(IO_PARAMS)) // SD0_Option
+                DEF_IO16(0x100060E0, core.sdMmcs[0].writeSoftReset(IO_PARAMS)) // SD0_SoftReset
                 DEF_IO16(0x10006026, core.sdMmcs[0].writeData16Blklen(IO_PARAMS)) // SD0_DATA16_BLKLEN
                 DEF_IO16(0x10006030, core.sdMmcs[0].writeData16Fifo(IO_PARAMS)) // SD0_DATA16_FIFO
                 DEF_IO16(0x100060D8, core.sdMmcs[0].writeDataCtl(IO_PARAMS)) // SD0_DATA_CTL
@@ -1463,6 +1591,13 @@ template <typename T> void Memory::ioWrite(CpuId id, uint32_t address, T value) 
                 DEF_IO16(0x1000700A, core.sdMmcs[1].writeData16Blkcnt(IO_PARAMS)) // SD1_DATA16_BLKCNT
                 DEF_IO32(0x1000701C, core.sdMmcs[1].writeIrqStatus(IO_PARAMS)) // SD1_IRQ_STATUS
                 DEF_IO32(0x10007020, core.sdMmcs[1].writeIrqMask(IO_PARAMS)) // SD1_IRQ_MASK
+                DEF_IO16(0x100070F6, (void)0)
+                DEF_IO32(0x100070F8, (void)0)
+                DEF_IO32(0x100070FC, core.sdMmcs[1].writeExtIrqMask(IO_PARAMS))
+                DEF_IO16(0x10007008, core.sdMmcs[1].writeStopAction(IO_PARAMS)) // SD1_StopAction
+                DEF_IO16(0x10007024, core.sdMmcs[1].writeClockCtl(IO_PARAMS)) // SD1_ClockCtl
+                DEF_IO16(0x10007028, core.sdMmcs[1].writeOption(IO_PARAMS)) // SD1_Option
+                DEF_IO16(0x100070E0, core.sdMmcs[1].writeSoftReset(IO_PARAMS)) // SD1_SoftReset
                 DEF_IO16(0x10007026, core.sdMmcs[1].writeData16Blklen(IO_PARAMS)) // SD1_DATA16_BLKLEN
                 DEF_IO16(0x10007030, core.sdMmcs[1].writeData16Fifo(IO_PARAMS)) // SD1_DATA16_FIFO
                 DEF_IO16(0x100070D8, core.sdMmcs[1].writeDataCtl(IO_PARAMS)) // SD1_DATA_CTL
@@ -1774,11 +1909,7 @@ template <typename T> void Memory::ioWrite(CpuId id, uint32_t address, T value) 
             }
         }
 
-        // Catch writes to unknown I/O registers
-        if (id == ARM9)
-            LOG_WARN("Unknown ARM9 I/O write: 0x%X\n", base);
-        else
-            LOG_WARN("Unknown ARM11 core %d I/O write: 0x%X\n", id, base);
+        core.unknownRegister("MMIO", accessCpu, accessAddress, sizeof(T), true, value);
         return;
 
     next:

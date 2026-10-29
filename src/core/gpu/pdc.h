@@ -37,6 +37,7 @@ public:
     uint32_t *getFrame();
     std::vector<uint32_t> latestFrame();
     void drawFrame();
+    void endVblank(int i);
 
     uint32_t readLcdSignal() { return lcdSignal; }
     uint32_t readLcdReset() { return lcdReset; }
@@ -54,7 +55,15 @@ public:
     uint32_t readFramebufFormat(int i) { return pdcFramebufFormat[i]; }
     uint32_t readInterruptType(int i) { return pdcInterruptType[i]; }
     uint32_t readFramebufSelAck(int i) { return pdcFramebufSelAck[i]; }
+    bool irqAsserted(int i) const { return (pdcInterruptType[i] & 1) && ((pdcFramebufSelAck[i] >> 16) & ~(pdcInterruptType[i] >> 8) & 7); }
     uint32_t readFramebufStep(int i) { return pdcFramebufStep[i]; }
+    uint32_t readTiming(int i, int reg) { return pdcTiming[i][reg]; }
+    uint32_t readLutData(int i) { return pdcLut[i][pdcLutIndex[i]++]; }
+    uint32_t readFramebufRt(int i, int buffer) { return pdcFramebufRt[i][buffer]; }
+    void writeTiming(int i, int reg, uint32_t mask, uint32_t value);
+    void writeLutIndex(int i, uint32_t mask, uint32_t value);
+    void writeLutData(int i, uint32_t mask, uint32_t value);
+    void writeFramebufRt(int i, int buffer, uint32_t mask, uint32_t value);
 
     void writeFramebufLt0(int i, uint32_t mask, uint32_t value);
     void writeFramebufLt1(int i, uint32_t mask, uint32_t value);
@@ -83,6 +92,10 @@ private:
     uint32_t pdcInterruptType[2] = {};
     uint32_t pdcFramebufSelAck[2] = {};
     uint32_t pdcFramebufStep[2] = {};
+    uint32_t pdcTiming[2][0x1A] = {};
+    uint32_t pdcLut[2][256] = {};
+    uint8_t pdcLutIndex[2] = {};
+    uint32_t pdcFramebufRt[2][2] = {};
 
     void drawScreen(int i, uint32_t *buffer);
 };

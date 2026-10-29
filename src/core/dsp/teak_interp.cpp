@@ -110,14 +110,14 @@ int TeakInterp::runOpcode() {
     }
 
     // Look up an instruction to execute and increment the program counter
-    uint16_t opcode = core.memory.read<uint16_t>(ARM11, 0x1FF00000 + (regPc << 1));
+    uint16_t opcode = core.deviceRead<uint16_t>("DSP-CODE", ARM11, 0x1FF00000 + (regPc << 1));
     incrementPc();
     return (this->*teakInstrs[opcode])(opcode);
 }
 
 uint16_t TeakInterp::readParam() {
     // Read an additional parameter word and increment the program counter
-    uint16_t param = core.memory.read<uint16_t>(ARM11, 0x1FF00000 + (regPc << 1));
+    uint16_t param = core.deviceRead<uint16_t>("DSP-CODE", ARM11, 0x1FF00000 + (regPc << 1));
     incrementPc();
     return param;
 }

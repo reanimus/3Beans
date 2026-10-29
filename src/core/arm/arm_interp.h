@@ -40,6 +40,7 @@ public:
     void debugWriteRegister(const std::string &name, uint32_t value);
     void debugRefreshPipeline() { *registers[15] = debugPc(); flushPipeline(); }
 
+    void setClockScale(unsigned scale) { clockScale = scale; clockPhase = 0; }
     void resetCycles();
     static void stopCycles(Core *core);
     template <bool cores, bool dsp, bool debug = false> static void runFrame(Core &core);
@@ -50,8 +51,11 @@ public:
     void invalidatePc() { pcData = nullptr; }
 
 private:
+    friend class Cp15;
+    bool undefinedCoprocessor(uint32_t opcode) const;
     int unhandledInstruction();
     int undefinedInstruction();
+    void checkBlockAlignment(uint32_t opcode, bool thumb);
     Core &core;
     CpuId id;
 
@@ -71,11 +75,30 @@ private:
 
     uint8_t *pcData = nullptr;
     uint32_t pipeline[2] = {};
+    uint32_t pipelineFaults[2] = {};
+    uint32_t fetchFault = 0;
+    unsigned clockScale = 1, clockPhase = 0;
     uint64_t cycles = 0;
-    uint64_t excValue = 0;
     uint32_t excAddress = 0;
+    unsigned excSize = 0;
+    ExclusivePolicy excPolicy = ExclusivePolicy::Local;
     bool exclusive = false;
     bool event = false;
+    // One outstanding asynchronous data-bus error per core. The first error
+    // is retained until an instruction boundary accepts it with CPSR.A clear.
+    uint32_t pendingAbort = 0;
+    uint8_t abortDelay = 0;
+    bool executingInstruction = false, dataAccessFailed = false;
+    uint32_t executingAddress = 0, executingOpcode = 0;
+    // CP14 state is per ARM11 and survives a pipeline/entry-point reinit.
+    // There is no external debugger to consume wDTR or fill rDTR.
+    uint32_t debugStatus = 2, debugWriteData = 0;
+    uint32_t jazelleOs = 0, jazelleMain = 0x18000000, jazelleConfig = 0x0038CB8B;
+    void writeDebugData(uint32_t value);
+    int dtrTransfer(uint32_t opcode, bool load);
+
+    void reserveExclusive(uint32_t address, unsigned size);
+    bool consumeExclusive(uint32_t address, unsigned size);
 
     static int (ArmInterp::*armInstrs[0x1000])(uint32_t);
     static int (ArmInterp::*thumbInstrs[0x400])(uint16_t);
@@ -88,6 +111,7 @@ private:
     uint32_t getOpcode32();
     void flushPipeline();
     void setCpsr(uint32_t value, bool save = false);
+    void restoreSpsr();
     int handleReserved(uint32_t opcode);
 
     int unkArm(uint32_t opcode);
@@ -410,6 +434,10 @@ private:
 
     int mul(uint32_t opcode);
     int mla(uint32_t opcode);
+    int umaal(uint32_t opcode);
+    int dualMultiply(uint32_t opcode);
+    int highMultiply(uint32_t opcode);
+    int absoluteDifference(uint32_t opcode);
     int umull(uint32_t opcode);
     int umlal(uint32_t opcode);
     int smull(uint32_t opcode);
@@ -454,6 +482,7 @@ private:
     int pkhbt(uint32_t opcode);
     int pkhtb(uint32_t opcode);
 
+    int packedArithmetic(uint32_t opcode);
     int sadd8(uint32_t opcode);
     int uadd8(uint32_t opcode);
     int uqadd8(uint32_t opcode);
@@ -560,6 +589,8 @@ private:
     int strPt(uint32_t opcode, uint32_t op2);
     int ldrdPt(uint32_t opcode, uint32_t op2);
     int strdPt(uint32_t opcode, uint32_t op2);
+    int loadDouble(uint32_t opcode, uint32_t address, bool writeback, uint32_t newBase);
+    int storeDouble(uint32_t opcode, uint32_t address, bool writeback, uint32_t newBase);
 
     int ldrsbOfrm(uint32_t opcode);
     int ldrsbOfim(uint32_t opcode);
@@ -843,6 +874,7 @@ private:
     int pushLrT(uint16_t opcode);
 
     int bx(uint32_t opcode);
+    int bxj(uint32_t opcode);
     int blxReg(uint32_t opcode);
     int b(uint32_t opcode);
     int bl(uint32_t opcode);
@@ -851,6 +883,8 @@ private:
     int bkpt(uint32_t opcode);
     int pld(uint32_t opcode);
     int cps(uint32_t opcode);
+    int cpsT(uint16_t opcode);
+    int hintsT(uint16_t opcode);
     int srs(uint32_t opcode);
     int rfe(uint32_t opcode);
     int wfi(uint32_t opcode);

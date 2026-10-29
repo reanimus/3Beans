@@ -265,6 +265,7 @@ public:
     uint32_t readIrqMaskH() { return gpuIrqMask >> 32; }
     uint32_t readIrqStatL() { return gpuIrqStat >> 0; }
     uint32_t readIrqStatH() { return gpuIrqStat >> 32; }
+    uint32_t readPscIrqStat();
     uint32_t readIrqAutostop() { return gpuIrqAutostop; }
 
     uint32_t readIrqReq(int i) { return gpuIrqReq[i]; }
@@ -488,7 +489,7 @@ private:
     std::atomic<uint16_t> taskStart{0};
     std::atomic<uint16_t> taskEnd{0};
     std::atomic<bool> running{false};
-    std::thread *thread;
+    std::thread *thread = nullptr;
 
     uint32_t cmdAddr = -1;
     uint32_t cmdEnd = 0;
@@ -623,8 +624,8 @@ private:
     void runThreaded();
     bool checkInterrupt(int i);
 
-    uint32_t getDispSrcOfs(uint32_t x, uint32_t y, uint32_t width);
-    uint32_t getDispDstOfs(uint32_t x, uint32_t y, uint32_t width);
+    static uint32_t getDispSrcOfs(uint32_t x, uint32_t y, uint32_t width, uint32_t flags);
+    static uint32_t getDispDstOfs(uint32_t x, uint32_t y, uint32_t width, uint32_t flags);
     void startFill(GpuFillRegs &regs);
     void startCopy(GpuCopyRegs &regs);
 

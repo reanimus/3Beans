@@ -26,6 +26,7 @@ wxIMPLEMENT_APP_NO_MAIN(b3App);
 int main(int argc, char **argv) {
     try { launchOptions.parse(argc, argv); }
     catch (const std::exception &e) { fprintf(stderr, "%s\n%s", e.what(), commandHelp()); return 2; }
+    if (launchOptions.version) { fputs(commandVersion(), stdout); return 0; }
     if (launchOptions.help) { fputs(commandHelp(), stdout); return 0; }
     if (launchOptions.headless) return runHeadless(launchOptions);
     // Our parser owns CLI arguments; wxWidgets receives only the application name.

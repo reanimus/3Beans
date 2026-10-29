@@ -6,3 +6,6 @@ boot11.bin
 nand.bin
 sd.img
 result
+
+/meta/build-identity.mk
+__pycache__/

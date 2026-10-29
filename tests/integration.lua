@@ -104,6 +104,7 @@ assert(emu:getKeys() == 0)
 emu:pressScreen(319, 239); emu:releaseScreen()
 emu:setLStick(-2047, 2047); emu:releaseLStick()
 emu:pressHome(); emu:releaseHome()
+emu:pressPower(); emu:releasePower()
 fails(function() emu:pressScreen(320, 0) end)
 
 -- Event snapshot semantics and rejection of recursive execution.

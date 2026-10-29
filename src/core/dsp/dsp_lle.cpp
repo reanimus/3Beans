@@ -56,7 +56,7 @@ uint32_t DspLle::getMiuAddr(uint16_t address) {
 uint16_t DspLle::readData(uint16_t address) {
     // Read a value from DSP data memory if not within the I/O area
     if (address < miuIoBase || address >= miuIoBase + 0x800)
-        return core.memory.read<uint16_t>(ARM11, getMiuAddr(address));
+        return core.deviceRead<uint16_t>("DSP-DATA", ARM11, getMiuAddr(address));
 
     // Read a value from a DSP I/O register
     switch (address - miuIoBase) {
@@ -165,7 +165,7 @@ uint16_t DspLle::readData(uint16_t address) {
 void DspLle::writeData(uint16_t address, uint16_t value) {
     // Write a value to DSP data memory if not within the I/O area
     if (address < miuIoBase || address >= miuIoBase + 0x800)
-        return core.memory.write<uint16_t>(ARM11, getMiuAddr(address), value);
+        return core.deviceWrite<uint16_t>("DSP-DATA", ARM11, getMiuAddr(address), value);
 
     // Write a value to a DSP I/O register
     switch (address - miuIoBase) {
@@ -349,9 +349,9 @@ uint16_t DspLle::dmaRead(uint8_t area, uint32_t address) {
     // Read a 16-bit value from a DMA area if it exists
     // TODO: handle restricted AHBM addresses
     switch (area) {
-        case 7: return core.memory.read<uint16_t>(ARM11, address & ~0x1); // AHBM
-        case 5: return core.memory.read<uint16_t>(ARM11, 0x1FF00000 + ((address << 1) & 0x3FFFE)); // Code
-        case 0: return core.memory.read<uint16_t>(ARM11, 0x1FF40000 + ((address << 1) & 0x3FFFE)); // Data
+        case 7: return core.deviceRead<uint16_t>("DSP-DMA", ARM11, address & ~0x1); // AHBM
+        case 5: return core.deviceRead<uint16_t>("DSP-DMA", ARM11, 0x1FF00000 + ((address << 1) & 0x3FFFE)); // Code
+        case 0: return core.deviceRead<uint16_t>("DSP-DMA", ARM11, 0x1FF40000 + ((address << 1) & 0x3FFFE)); // Data
         case 1: return readData(miuIoBase + (address & 0x7FF)); // MMIO
 
     default:
@@ -365,9 +365,9 @@ void DspLle::dmaWrite(uint8_t area, uint32_t address, uint16_t value) {
     // Write a 16-bit value to a DMA area if it exists
     // TODO: handle restricted AHBM addresses
     switch (area) {
-        case 7: return core.memory.write<uint16_t>(ARM11, address & ~0x1, value); // AHBM
-        case 5: return core.memory.write<uint16_t>(ARM11, 0x1FF00000 + ((address << 1) & 0x3FFFE), value); // Code
-        case 0: return core.memory.write<uint16_t>(ARM11, 0x1FF40000 + ((address << 1) & 0x3FFFE), value); // Data
+        case 7: return core.deviceWrite<uint16_t>("DSP-DMA", ARM11, address & ~0x1, value); // AHBM
+        case 5: return core.deviceWrite<uint16_t>("DSP-DMA", ARM11, 0x1FF00000 + ((address << 1) & 0x3FFFE), value); // Code
+        case 0: return core.deviceWrite<uint16_t>("DSP-DMA", ARM11, 0x1FF40000 + ((address << 1) & 0x3FFFE), value); // Data
         case 1: return writeData(miuIoBase + (address & 0x7FF), value); // MMIO
 
     default:
@@ -774,6 +774,11 @@ void DspLle::writeAudOutFlush(uint16_t value) {
 }
 
 uint16_t DspLle::readPdata() {
+    // Software must check PSTS.NotEmpty before reading. The hardware result
+    // of an empty read is undocumented; return zero without consuming a slot.
+    // Popping an empty host queue corrupts it and can crash later guest reads.
+    if (readFifo.empty()) return 0;
+
     // Pop a value from the read FIFO and update it if necessary
     uint16_t value = readFifo.front();
     readFifo.pop();

@@ -23,6 +23,10 @@
 #include <chrono>
 #include <functional>
 #include <vector>
+#include <set>
+#include <tuple>
+#include <stdexcept>
+#include <cstring>
 
 #include "defines.h"
 #include "settings.h"
@@ -45,12 +49,17 @@
 #include "io/cartridge.h"
 #include "io/i2c.h"
 #include "io/input.h"
+#include "io/legacy.h"
 #include "io/pxi.h"
 #include "io/sd_mmc.h"
 #include "io/wifi.h"
 #include "memory/cdma.h"
 #include "memory/memory.h"
 #include "memory/ndma.h"
+
+struct UnknownRegisterError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 enum CoreError {
     ERROR_BOOTROM
@@ -107,10 +116,18 @@ enum Task {
     SDMMC1_READ_BLOCK,
     SDMMC0_WRITE_BLOCK,
     SDMMC1_WRITE_BLOCK,
+    SDMMC0_CARD_DETECT,
+    SDMMC1_CARD_DETECT,
     WIFI_READ_BLOCK,
     WIFI_WRITE_BLOCK,
     NTR_WORD_READY,
     CTR_WORD_READY,
+    INPUT_POWER_PRESS,
+    INPUT_POWER_HOLD,
+    PDC0_END_VBLANK,
+    PDC1_END_VBLANK,
+    LEGACY0_UPDATE,
+    LEGACY1_UPDATE,
     MAX_TASKS
 };
 
@@ -131,17 +148,44 @@ public:
     std::function<bool(CpuId)> beforeInstruction;
     std::function<bool(CpuId)> afterInstruction;
     std::function<void(CpuId, uint32_t, unsigned, bool, uint32_t)> memoryAccess;
+    std::function<void(const DmaAccess&)> dmaAccess;
     std::function<bool()> shouldYield;
     bool observingData = false;
     uint8_t watchReads = 0, watchWrites = 0;
     uint8_t beforeMask = 0, afterMask = 0;
     void setDebugging(bool enabled);
+    void setCacheDiagnostics(bool enabled);
     uint32_t instructionAddress = 0;
     int schedulerCpu = 0;
     unsigned pollInstructions = 0;
     uint64_t currentCycle() const { return elapsedCycles + globalCycles; }
+    template <typename T> T deviceRead(const char* engine, CpuId bus, uint32_t address) {
+        T value = memory.read<T>(bus, address);
+        if (cp15.cacheDiagnostics) cp15.diagnoseDeviceAccess(engine, bus, address, sizeof(T), false);
+        return value;
+    }
+    template <typename T> void deviceWrite(const char* engine, CpuId bus, uint32_t address, T value) {
+        memory.write<T>(bus, address, value);
+        if (cp15.cacheDiagnostics) cp15.diagnoseDeviceAccess(engine, bus, address, sizeof(T), true);
+    }
+    template <typename T> T dmaRead(const char* engine, unsigned channel, CpuId cpu, uint32_t address,
+                                  int prot = -1, unsigned cache = 0) {
+        T value = cpu != ARM9 && Legacy::fifoAddress(address) &&
+            (!std::strcmp(engine, "CDMA0") || !std::strcmp(engine, "CDMA1")) ?
+            T(legacy.readFifo(address, sizeof(T))) : deviceRead<T>(engine, cpu, address);
+        if (dmaAccess) dmaAccess({engine, channel, cpu, address, value, sizeof(T), false, currentCycle(),
+            prot >= 0, uint8_t(prot >= 0 ? prot : 0), uint8_t(cache)});
+        return value;
+    }
+    template <typename T> void dmaWrite(const char* engine, unsigned channel, CpuId cpu, uint32_t address, T value,
+                                      int prot = -1, unsigned cache = 0) {
+        deviceWrite<T>(engine, cpu, address, value);
+        if (dmaAccess) dmaAccess({engine, channel, cpu, address, value, sizeof(T), true, currentCycle(),
+            prot >= 0, uint8_t(prot >= 0 ? prot : 0), uint8_t(cache)});
+    }
+
     int renderer() const { return (bootConfig.headless || bootConfig.forceSoftware) ? 0 : Settings::gpuRenderer; }
-    int threadedRenderer() const { return bootConfig.headless ? 0 : Settings::threadedGpu; }
+    int threadedRenderer() const { return (bootConfig.headless || diagnosticGpuSync) ? 0 : Settings::threadedGpu; }
 
     int fps = 0;
     bool n3dsMode = false;
@@ -157,6 +201,7 @@ public:
     I2c i2c;
     Input input;
     Interrupts interrupts;
+    Legacy legacy;
     Memory memory;
     Ndma ndma;
     Pdc pdc;
@@ -178,10 +223,14 @@ public:
 
     void runFrame() { (*runFunc)(*this); }
     void schedule(Task task, uint64_t cycles);
+    void cancel(Task task);
     void initDsp();
+    void unknownRegister(const char* space, CpuId cpu, uint32_t address, unsigned width, bool write, uint32_t value = 0);
 
 private:
+    std::set<std::tuple<std::string, CpuId, uint32_t, unsigned, bool>> unknownRegisters;
     bool debugging = false;
+    bool diagnosticGpuSync = false;
     std::function<void()> tasks[MAX_TASKS];
     void (*runFunc)(Core&) = &ArmInterp::runFrame<false, false>;
     int dspCurrent = 0;

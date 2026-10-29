@@ -32,13 +32,15 @@ public:
     void clearDrq(uint8_t type);
     void update();
 
-    uint32_t readSad(int i) { return ndmaSad[i]; }
-    uint32_t readDad(int i) { return ndmaDad[i]; }
-    uint32_t readTcnt(int i) { return ndmaTcnt[i]; }
-    uint32_t readWcnt(int i) { return ndmaWcnt[i]; }
+    uint32_t readGcnt() { return ndmaGcnt; }
+    uint32_t readSad(int i) { return (ndmaGcnt & 1) ? srcAddrs[i] : ndmaSad[i]; }
+    uint32_t readDad(int i) { return (ndmaGcnt & 1) ? dstAddrs[i] : ndmaDad[i]; }
+    uint32_t readTcnt(int i) { return (ndmaGcnt & 1) ? totalCounts[i] : ndmaTcnt[i]; }
+    uint32_t readWcnt(int i) { return (ndmaGcnt & 1) ? wordCounts[i] : ndmaWcnt[i]; }
     uint32_t readFdata(int i) { return ndmaFdata[i]; }
     uint32_t readCnt(int i) { return ndmaCnt[i]; }
 
+    void writeGcnt(uint32_t mask, uint32_t value);
     void writeSad(int i, uint32_t mask, uint32_t value);
     void writeDad(int i, uint32_t mask, uint32_t value);
     void writeTcnt(int i, uint32_t mask, uint32_t value);
@@ -51,9 +53,11 @@ private:
 
     uint32_t srcAddrs[8] = {};
     uint32_t dstAddrs[8] = {};
+    uint32_t totalCounts[8] = {}, wordCounts[8] = {};
     uint32_t drqMask = 0xFFFF0000;
     uint8_t runMask = 0;
 
+    uint32_t ndmaGcnt = 0;
     uint32_t ndmaSad[8] = {};
     uint32_t ndmaDad[8] = {};
     uint32_t ndmaTcnt[8] = {};
@@ -62,5 +66,6 @@ private:
     uint32_t ndmaCnt[8] = {};
 
     bool shouldTransfer(int i, uint8_t type);
+    bool requestActive(int i);
     void transferBlock(int i);
 };

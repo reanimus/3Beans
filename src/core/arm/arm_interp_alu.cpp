@@ -20,6 +20,12 @@
 #include "arm_interp.h"
 #include "../core.h"
 
+static FORCE_INLINE int64_t signedLong(uint32_t high, uint32_t low) {
+    // Form a signed 64-bit accumulator without left-shifting a negative host
+    // integer or overflowing a signed shift when bit 31 of the high word is set.
+    return int64_t(int32_t(high)) * 0x100000000LL + low;
+}
+
 // Define functions for each ARM shift variation
 #define ALU_FUNCS(func, S) \
     int ArmInterp::func##Lli(uint32_t opcode) { return func(opcode, lli##S(opcode)); } \
@@ -127,7 +133,7 @@ FORCE_INLINE uint32_t ArmInterp::rri(uint32_t opcode) { // Rm,ROR #i
     // A shift of 0 translates to a rotate with carry of 1
     uint32_t value = *registers[opcode & 0xF];
     uint8_t shift = (opcode >> 7) & 0x1F;
-    return shift ? ((value << (32 - shift)) | (value >> shift)) : (((cpsr & BIT(29)) << 2) | (value >> 1));
+    return shift ? (ROR32(value, shift)) : (((cpsr & BIT(29)) << 2) | (value >> 1));
 }
 
 FORCE_INLINE uint32_t ArmInterp::rrr(uint32_t opcode) { // Rm,ROR Rs
@@ -135,14 +141,14 @@ FORCE_INLINE uint32_t ArmInterp::rrr(uint32_t opcode) { // Rm,ROR Rs
     // When used as Rm, the program counter is read with +4
     uint32_t value = *registers[opcode & 0xF] + (((opcode & 0xF) == 0xF) << 2);
     uint8_t shift = *registers[(opcode >> 8) & 0xF];
-    return (value << (32 - (shift & 0x1F))) | (value >> ((shift & 0x1F)));
+    return ROR32(value, shift);
 }
 
 FORCE_INLINE uint32_t ArmInterp::imm(uint32_t opcode) { // #i
     // Rotate 8-bit immediate right by a multiple of 2
     uint32_t value = opcode & 0xFF;
     uint8_t shift = (opcode >> 7) & 0x1E;
-    return (value << (32 - shift)) | (value >> shift);
+    return ROR32(value, shift);
 }
 
 FORCE_INLINE uint32_t ArmInterp::lliS(uint32_t opcode) { // Rm,LSL #i (S)
@@ -203,7 +209,7 @@ FORCE_INLINE uint32_t ArmInterp::rriS(uint32_t opcode) { // Rm,ROR #i (S)
     // A shift of 0 translates to a rotate with carry of 1
     uint32_t value = *registers[opcode & 0xF];
     uint8_t shift = (opcode >> 7) & 0x1F;
-    uint32_t res = shift ? ((value << (32 - shift)) | (value >> shift)) : (((cpsr & BIT(29)) << 2) | (value >> 1));
+    uint32_t res = shift ? (ROR32(value, shift)) : (((cpsr & BIT(29)) << 2) | (value >> 1));
     cpsr = (cpsr & ~BIT(29)) | ((bool)(value & BIT(shift ? (shift - 1) : 0)) << 29);
     return res;
 }
@@ -214,7 +220,7 @@ FORCE_INLINE uint32_t ArmInterp::rrrS(uint32_t opcode) { // Rm,ROR Rs (S)
     uint32_t value = *registers[opcode & 0xF] + (((opcode & 0xF) == 0xF) << 2);
     uint8_t shift = *registers[(opcode >> 8) & 0xF];
     if (shift > 0) cpsr = (cpsr & ~BIT(29)) | ((bool)(value & BIT((shift - 1) & 0x1F)) << 29);
-    return (value << (32 - (shift & 0x1F))) | (value >> ((shift & 0x1F)));
+    return ROR32(value, shift);
 }
 
 FORCE_INLINE uint32_t ArmInterp::immS(uint32_t opcode) { // #i (S)
@@ -222,7 +228,7 @@ FORCE_INLINE uint32_t ArmInterp::immS(uint32_t opcode) { // #i (S)
     uint32_t value = opcode & 0xFF;
     uint8_t shift = (opcode >> 7) & 0x1E;
     if (shift > 0) cpsr = (cpsr & ~BIT(29)) | ((bool)(value & BIT(shift - 1)) << 29);
-    return (value << (32 - shift)) | (value >> shift);
+    return ROR32(value, shift);
 }
 
 FORCE_INLINE int ArmInterp::_and(uint32_t opcode, uint32_t op2) { // AND Rd,Rn,op2
@@ -425,7 +431,7 @@ FORCE_INLINE int ArmInterp::ands(uint32_t opcode, uint32_t op2) { // ANDS Rd,Rn,
 
     // Handle pipelining and mode switching
     if (op0 != registers[15]) return 1;
-    if (spsr) setCpsr(*spsr);
+    restoreSpsr();
     flushPipeline();
     return 3;
 }
@@ -440,7 +446,7 @@ FORCE_INLINE int ArmInterp::eors(uint32_t opcode, uint32_t op2) { // EORS Rd,Rn,
 
     // Handle pipelining and mode switching
     if (op0 != registers[15]) return 1;
-    if (spsr) setCpsr(*spsr);
+    restoreSpsr();
     flushPipeline();
     return 3;
 }
@@ -456,7 +462,7 @@ FORCE_INLINE int ArmInterp::subs(uint32_t opcode, uint32_t op2) { // SUBS Rd,Rn,
 
     // Handle pipelining and mode switching
     if (op0 != registers[15]) return 1;
-    if (spsr) setCpsr(*spsr);
+    restoreSpsr();
     flushPipeline();
     return 3;
 }
@@ -472,7 +478,7 @@ FORCE_INLINE int ArmInterp::rsbs(uint32_t opcode, uint32_t op2) { // RSBS Rd,Rn,
 
     // Handle pipelining and mode switching
     if (op0 != registers[15]) return 1;
-    if (spsr) setCpsr(*spsr);
+    restoreSpsr();
     flushPipeline();
     return 3;
 }
@@ -488,7 +494,7 @@ FORCE_INLINE int ArmInterp::adds(uint32_t opcode, uint32_t op2) { // ADDS Rd,Rn,
 
     // Handle pipelining and mode switching
     if (op0 != registers[15]) return 1;
-    if (spsr) setCpsr(*spsr);
+    restoreSpsr();
     flushPipeline();
     return 3;
 }
@@ -504,7 +510,7 @@ FORCE_INLINE int ArmInterp::adcs(uint32_t opcode, uint32_t op2) { // ADCS Rd,Rn,
 
     // Handle pipelining and mode switching
     if (op0 != registers[15]) return 1;
-    if (spsr) setCpsr(*spsr);
+    restoreSpsr();
     flushPipeline();
     return 3;
 }
@@ -520,7 +526,7 @@ FORCE_INLINE int ArmInterp::sbcs(uint32_t opcode, uint32_t op2) { // SBCS Rd,Rn,
 
     // Handle pipelining and mode switching
     if (op0 != registers[15]) return 1;
-    if (spsr) setCpsr(*spsr);
+    restoreSpsr();
     flushPipeline();
     return 3;
 }
@@ -536,7 +542,7 @@ FORCE_INLINE int ArmInterp::rscs(uint32_t opcode, uint32_t op2) { // RSCS Rd,Rn,
 
     // Handle pipelining and mode switching
     if (op0 != registers[15]) return 1;
-    if (spsr) setCpsr(*spsr);
+    restoreSpsr();
     flushPipeline();
     return 3;
 }
@@ -551,7 +557,7 @@ FORCE_INLINE int ArmInterp::orrs(uint32_t opcode, uint32_t op2) { // ORRS Rd,Rn,
 
     // Handle pipelining and mode switching
     if (op0 != registers[15]) return 1;
-    if (spsr) setCpsr(*spsr);
+    restoreSpsr();
     flushPipeline();
     return 3;
 }
@@ -564,7 +570,7 @@ FORCE_INLINE int ArmInterp::movs(uint32_t opcode, uint32_t op2) { // MOVS Rd,op2
 
     // Handle pipelining and mode switching
     if (op0 != registers[15]) return 1;
-    if (spsr) setCpsr(*spsr);
+    restoreSpsr();
     flushPipeline();
     return 3;
 }
@@ -579,7 +585,7 @@ FORCE_INLINE int ArmInterp::bics(uint32_t opcode, uint32_t op2) { // BICS Rd,Rn,
 
     // Handle pipelining and mode switching
     if (op0 != registers[15]) return 1;
-    if (spsr) setCpsr(*spsr);
+    restoreSpsr();
     flushPipeline();
     return 3;
 }
@@ -592,7 +598,7 @@ FORCE_INLINE int ArmInterp::mvns(uint32_t opcode, uint32_t op2) { // MVNS Rd,op2
 
     // Handle pipelining and mode switching
     if (op0 != registers[15]) return 1;
-    if (spsr) setCpsr(*spsr);
+    restoreSpsr();
     flushPipeline();
     return 3;
 }
@@ -614,6 +620,64 @@ int ArmInterp::mla(uint32_t opcode) { // MLA Rd,Rm,Rs,Rn
     uint32_t op3 = *registers[(opcode >> 12) & 0xF];
     *op0 = op1 * op2 + op3;
     return 2;
+}
+
+int ArmInterp::umaal(uint32_t opcode) { // UMAAL RdLo,RdHi,Rm,Rs
+    if (id == ARM9) return undefinedInstruction();
+    uint32_t *lo = registers[(opcode >> 12) & 15], *hi = registers[(opcode >> 16) & 15];
+    uint64_t product = uint64_t(*registers[opcode & 15]) * *registers[(opcode >> 8) & 15];
+    // Both destination registers are independent unsigned 32-bit addends.
+    uint64_t result = product + *lo + *hi;
+    *lo = uint32_t(result), *hi = uint32_t(result >> 32);
+    return 3;
+}
+
+int ArmInterp::dualMultiply(uint32_t opcode) {
+    if (id == ARM9) return undefinedInstruction();
+    uint32_t a = *registers[opcode & 15], b = *registers[(opcode >> 8) & 15];
+    if (opcode & BIT(5)) b = (b << 16) | (b >> 16);
+    int64_t low = int64_t(int16_t(a)) * int16_t(b);
+    int64_t high = int64_t(int16_t(a >> 16)) * int16_t(b >> 16);
+    int64_t product = (opcode & BIT(6)) ? low - high : low + high;
+    unsigned acc = (opcode >> 12) & 15, dest = (opcode >> 16) & 15;
+    if (opcode & BIT(22)) { // SMLALD/SMLSLD: modulo-64-bit accumulation, no flags
+        uint64_t result = (uint64_t(*registers[dest]) << 32) | *registers[acc];
+        result += uint64_t(product);
+        *registers[acc] = uint32_t(result), *registers[dest] = uint32_t(result >> 32);
+        return 3;
+    }
+    // R15 in the accumulator field selects SMUAD/SMUSD, not a PC operand.
+    int64_t result = product + (acc == 15 ? 0 : int64_t(int32_t(*registers[acc])));
+    *registers[dest] = uint32_t(result);
+    // Q reflects the final three-term sum, never an overflowing intermediate.
+    // SMUSD's difference cannot overflow; the same range check preserves Q.
+    if (result < INT32_MIN || result > INT32_MAX) cpsr |= BIT(27);
+    return 2;
+}
+
+int ArmInterp::highMultiply(uint32_t opcode) {
+    if (id == ARM9) return undefinedInstruction();
+    int64_t a = int32_t(*registers[opcode & 15]), b = int32_t(*registers[(opcode >> 8) & 15]);
+    unsigned acc = (opcode >> 12) & 15;
+    uint64_t product = uint64_t(a * b);
+    uint64_t result = acc == 15 ? 0 : uint64_t(*registers[acc]) << 32;
+    result = (opcode & BIT(6)) ? result - product : result + product;
+    if (opcode & BIT(5)) result += 0x80000000ULL;
+    *registers[(opcode >> 16) & 15] = uint32_t(result >> 32);
+    return 2;
+}
+
+int ArmInterp::absoluteDifference(uint32_t opcode) { // USAD8 / USADA8
+    if (id == ARM9) return undefinedInstruction();
+    uint32_t a = *registers[opcode & 15], b = *registers[(opcode >> 8) & 15];
+    unsigned acc = (opcode >> 12) & 15;
+    uint32_t result = acc == 15 ? 0 : *registers[acc];
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+        int difference = int((a >> shift) & 255) - int((b >> shift) & 255);
+        result += difference < 0 ? -difference : difference;
+    }
+    *registers[(opcode >> 16) & 15] = result;
+    return 1;
 }
 
 int ArmInterp::umull(uint32_t opcode) { // UMULL RdLo,RdHi,Rm,Rs
@@ -657,7 +721,7 @@ int ArmInterp::smlal(uint32_t opcode) { // SMLAL RdLo,RdHi,Rm,Rs
     int32_t op2 = *registers[opcode & 0xF];
     int32_t op3 = *registers[(opcode >> 8) & 0xF];
     int64_t res = int64_t(op2) * op3;
-    res += (int64_t(*op1) << 32) | *op0;
+    res += signedLong(*op1, *op0);
     *op0 = res, *op1 = res >> 32;
     return 3;
 }
@@ -727,7 +791,7 @@ int ArmInterp::smlals(uint32_t opcode) { // SMLALS RdLo,RdHi,Rm,Rs
     int32_t op2 = *registers[opcode & 0xF];
     int32_t op3 = *registers[(opcode >> 8) & 0xF];
     int64_t res = int64_t(op2) * op3;
-    res += (int64_t(*op1) << 32) | *op0;
+    res += signedLong(*op1, *op0);
     *op0 = res, *op1 = res >> 32;
     cpsr = (cpsr & ~0xC0000000) | (*op1 & BIT(31)) | ((res == 0) << 30);
     return 5;
@@ -859,7 +923,7 @@ int ArmInterp::smlalbb(uint32_t opcode) { // SMLALBB RdLo,RdHi,Rm,Rs
     uint32_t *op1 = registers[(opcode >> 16) & 0xF];
     int16_t op2 = *registers[opcode & 0xF];
     int16_t op3 = *registers[(opcode >> 8) & 0xF];
-    int64_t res = (int64_t(*op1) << 32) | *op0;
+    int64_t res = signedLong(*op1, *op0);
     res += op2 * op3;
     *op0 = res, *op1 = res >> 32;
     return 2;
@@ -871,7 +935,7 @@ int ArmInterp::smlalbt(uint32_t opcode) { // SMLALBT RdLo,RdHi,Rm,Rs
     uint32_t *op1 = registers[(opcode >> 16) & 0xF];
     int16_t op2 = *registers[opcode & 0xF];
     int16_t op3 = *registers[(opcode >> 8) & 0xF] >> 16;
-    int64_t res = (int64_t(*op1) << 32) | *op0;
+    int64_t res = signedLong(*op1, *op0);
     res += op2 * op3;
     *op0 = res, *op1 = res >> 32;
     return 2;
@@ -883,7 +947,7 @@ int ArmInterp::smlaltb(uint32_t opcode) { // SMLALTB RdLo,RdHi,Rm,Rs
     uint32_t *op1 = registers[(opcode >> 16) & 0xF];
     int16_t op2 = *registers[opcode & 0xF] >> 16;
     int16_t op3 = *registers[(opcode >> 8) & 0xF];
-    int64_t res = (int64_t(*op1) << 32) | *op0;
+    int64_t res = signedLong(*op1, *op0);
     res += op2 * op3;
     *op0 = res, *op1 = res >> 32;
     return 2;
@@ -895,7 +959,7 @@ int ArmInterp::smlaltt(uint32_t opcode) { // SMLALTT RdLo,RdHi,Rm,Rs
     uint32_t *op1 = registers[(opcode >> 16) & 0xF];
     int16_t op2 = *registers[opcode & 0xF] >> 16;
     int16_t op3 = *registers[(opcode >> 8) & 0xF] >> 16;
-    int64_t res = (int64_t(*op1) << 32) | *op0;
+    int64_t res = signedLong(*op1, *op0);
     res += op2 * op3;
     *op0 = res, *op1 = res >> 32;
     return 2;
@@ -947,20 +1011,21 @@ int ArmInterp::clz(uint32_t opcode) { // CLZ Rd,Rm
 
 int ArmInterp::sxtab16(uint32_t opcode) { // SXTAB Rd,Rm,ROR #imm
     // Sign-extend two bytes with rotation and optional addition
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[opcode & 0xF];
     uint32_t op2 = (~opcode & 0xF0000) ? *registers[(opcode >> 16) & 0xF] : 0;
     uint8_t shift = (opcode >> 7) & 0x18;
-    uint16_t res1 = int8_t(op1 >> (shift + 0)) + op2;
-    uint16_t res2 = int8_t(op1 >> (shift + 16)) + op2;
+    op1 = ROR32(op1, shift);
+    uint16_t res1 = int8_t(op1) + op2;
+    uint16_t res2 = int8_t(op1 >> 16) + (op2 >> 16);
     *op0 = (res2 << 16) | res1;
     return 1;
 }
 
 int ArmInterp::sxtab(uint32_t opcode) { // SXTAB Rd,Rn,Rm,ROR #imm
     // Sign-extend byte with rotation and optional addition
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[opcode & 0xF];
     uint32_t op2 = (~opcode & 0xF0000) ? *registers[(opcode >> 16) & 0xF] : 0;
@@ -971,31 +1036,32 @@ int ArmInterp::sxtab(uint32_t opcode) { // SXTAB Rd,Rn,Rm,ROR #imm
 
 int ArmInterp::sxtah(uint32_t opcode) { // SXTAH Rd,Rn,Rm,ROR #imm
     // Sign-extend half-word with rotation and optional addition
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[opcode & 0xF];
     uint32_t op2 = (~opcode & 0xF0000) ? *registers[(opcode >> 16) & 0xF] : 0;
     uint8_t shift = (opcode >> 7) & 0x18;
-    *op0 = int16_t((op1 >> shift) | (op1 << (32 - shift))) + op2;
+    *op0 = int16_t(ROR32(op1, shift)) + op2;
     return 1;
 }
 
 int ArmInterp::uxtab16(uint32_t opcode) { // UXTAB Rd,Rn,Rm,ROR #imm
     // Zero-extend two bytes with rotation and optional addition
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[opcode & 0xF];
     uint32_t op2 = (~opcode & 0xF0000) ? *registers[(opcode >> 16) & 0xF] : 0;
     uint8_t shift = (opcode >> 7) & 0x18;
-    uint16_t res1 = uint8_t(op1 >> (shift + 0)) + op2;
-    uint16_t res2 = uint8_t(op1 >> (shift + 16)) + op2;
+    op1 = ROR32(op1, shift);
+    uint16_t res1 = uint8_t(op1) + op2;
+    uint16_t res2 = uint8_t(op1 >> 16) + (op2 >> 16);
     *op0 = (res2 << 16) | res1;
     return 1;
 }
 
 int ArmInterp::uxtab(uint32_t opcode) { // UXTAB Rd,Rn,Rm,ROR #imm
     // Zero-extend byte with rotation and optional addition
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[opcode & 0xF];
     uint32_t op2 = (~opcode & 0xF0000) ? *registers[(opcode >> 16) & 0xF] : 0;
@@ -1006,18 +1072,18 @@ int ArmInterp::uxtab(uint32_t opcode) { // UXTAB Rd,Rn,Rm,ROR #imm
 
 int ArmInterp::uxtah(uint32_t opcode) { // UXTAH Rd,Rn,Rm,ROR #imm
     // Zero-extend half-word with rotation and optional addition
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[opcode & 0xF];
     uint32_t op2 = (~opcode & 0xF0000) ? *registers[(opcode >> 16) & 0xF] : 0;
     uint8_t shift = (opcode >> 7) & 0x18;
-    *op0 = uint16_t((op1 >> shift) | (op1 << (32 - shift))) + op2;
+    *op0 = uint16_t(ROR32(op1, shift)) + op2;
     return 1;
 }
 
 int ArmInterp::rev16(uint32_t opcode) { // REV16 Rd,Rm
     // Reverse byte order of two half-words
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[opcode & 0xF];
     *op0 = ((op1 >> 8) & 0xFF00FF) | ((op1 << 8) & 0xFF00FF00);
@@ -1026,7 +1092,7 @@ int ArmInterp::rev16(uint32_t opcode) { // REV16 Rd,Rm
 
 int ArmInterp::revsh(uint32_t opcode) { // REVSH Rd,Rm
     // Reverse byte order of half-word and sign-extend
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[opcode & 0xF];
     *op0 = int16_t(((op1 >> 8) & 0xFF) | (op1 << 8));
@@ -1035,7 +1101,7 @@ int ArmInterp::revsh(uint32_t opcode) { // REVSH Rd,Rm
 
 int ArmInterp::rev(uint32_t opcode) { // REV Rd,Rm
     // Reverse byte order of word
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[opcode & 0xF];
     *op0 = BSWAP32(op1);
@@ -1044,7 +1110,7 @@ int ArmInterp::rev(uint32_t opcode) { // REV Rd,Rm
 
 int ArmInterp::pkhbt(uint32_t opcode) { // PKHBT Rd,Rn,Rm,LSL #i
     // Combine a register's low half with a shifted register's high half
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     uint32_t op2 = lli(opcode);
@@ -1054,7 +1120,7 @@ int ArmInterp::pkhbt(uint32_t opcode) { // PKHBT Rd,Rn,Rm,LSL #i
 
 int ArmInterp::pkhtb(uint32_t opcode) { // PKHTB Rd,Rn,Rm,ASR #i
     // Combine a register's high half with a shifted register's low half
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     uint32_t op2 = ari(opcode);
@@ -1062,9 +1128,52 @@ int ArmInterp::pkhtb(uint32_t opcode) { // PKHTB Rd,Rn,Rm,ASR #i
     return 1;
 }
 
+int ArmInterp::packedArithmetic(uint32_t opcode) {
+    // ARMv6 parallel arithmetic (DDI 0100I A3.16.1). Decode only the
+    // allocated lane operations. MPCore ignores the SBO field at bits 11:8.
+    unsigned kind = (opcode >> 20) & 7, op = (opcode >> 5) & 7;
+    if (kind == 0 || kind == 4 || op == 5 || op == 6)
+        return unkArm(opcode);
+    if (id == ARM9) return undefinedInstruction();
+    unsigned width = op >= 4 ? 8 : 16;
+    unsigned mask = (1U << width) - 1;
+    bool isSigned = kind < 4, exchange = op == 1 || op == 2;
+    unsigned mode = kind & 3; // ordinary, saturating, halving
+    uint32_t a = *registers[(opcode >> 16) & 15], b = *registers[opcode & 15];
+    uint32_t result = 0, ge = 0;
+    for (unsigned shift = 0; shift < 32; shift += width) {
+        int left = (a >> shift) & mask;
+        int right = (b >> (exchange ? shift ^ 16 : shift)) & mask;
+        if (isSigned) {
+            if (left & (1U << (width - 1))) left -= 1 << width;
+            if (right & (1U << (width - 1))) right -= 1 << width;
+        }
+        bool subtract = op == 3 || op == 7 || (op == 1 && shift == 0) || (op == 2 && shift == 16);
+        int value = subtract ? left - right : left + right;
+        if (mode == 1) {
+            // GE means nonnegative for signed arithmetic and unsigned subtract,
+            // carry for unsigned add. Saturating/halving forms preserve all flags,
+            // including Q (unlike scalar QADD/QSUB).
+            bool carry = isSigned || subtract ? value >= 0 : value > int(mask);
+            if (carry) ge |= (width == 8 ? 1U : 3U) << (shift / 8);
+        } else if (mode == 2) {
+            int lo = isSigned ? -(1 << (width - 1)) : 0;
+            int hi = isSigned ? (1 << (width - 1)) - 1 : int(mask);
+            value = std::max(lo, std::min(hi, value));
+        }
+        // Extract bits [width:1], including the borrow/sign bit. An unsigned
+        // shift avoids host-dependent signed right-shift behavior.
+        uint32_t lane = mode == 3 ? uint32_t(value) >> 1 : uint32_t(value);
+        result |= (lane & mask) << shift;
+    }
+    *registers[(opcode >> 12) & 15] = result;
+    if (mode == 1) cpsr = (cpsr & ~0xF0000U) | (ge << 16);
+    return 1;
+}
+
 int ArmInterp::sadd8(uint32_t opcode) { // SADD8 Rd,Rn,Rm
     // Signed parallel 8-bit addition and set GE flags
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     uint32_t op2 = *registers[opcode & 0xF];
@@ -1079,7 +1188,7 @@ int ArmInterp::sadd8(uint32_t opcode) { // SADD8 Rd,Rn,Rm
 
 int ArmInterp::uadd8(uint32_t opcode) { // UADD8 Rd,Rn,Rm
     // Unsigned parallel 8-bit addition and set GE flags
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     uint32_t op2 = *registers[opcode & 0xF];
@@ -1093,7 +1202,7 @@ int ArmInterp::uadd8(uint32_t opcode) { // UADD8 Rd,Rn,Rm
 
 int ArmInterp::uqadd8(uint32_t opcode) { // UQADD8 Rd,Rn,Rm
     // Unsigned parallel 8-bit addition with saturation
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     uint32_t op2 = *registers[opcode & 0xF];
@@ -1105,7 +1214,7 @@ int ArmInterp::uqadd8(uint32_t opcode) { // UQADD8 Rd,Rn,Rm
 
 int ArmInterp::uhadd8(uint32_t opcode) { // UHADD8 Rd,Rn,Rm
     // Unsigned parallel 8-bit addition and halve the results
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     uint32_t op2 = *registers[opcode & 0xF];
@@ -1117,20 +1226,20 @@ int ArmInterp::uhadd8(uint32_t opcode) { // UHADD8 Rd,Rn,Rm
 
 int ArmInterp::sadd16(uint32_t opcode) { // SADD16 Rd,Rn,Rm
     // Signed parallel 16-bit addition and set GE flags
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     uint32_t op2 = *registers[opcode & 0xF];
     int32_t tmp1 = int16_t(op1 >> 0) + int16_t(op2 >> 0);
     int32_t tmp2 = int16_t(op1 >> 16) + int16_t(op2 >> 16);
-    *op0 = ((tmp2 << 16) & 0xFFFF0000) | (tmp1 & 0xFFFF);
+    *op0 = (uint32_t(tmp2) << 16) | (tmp1 & 0xFFFF);
     cpsr = (cpsr & ~0xF0000) | ((tmp1 >= 0) ? 0x30000 : 0) | ((tmp2 >= 0) ? 0xC0000 : 0);
     return 1;
 }
 
 int ArmInterp::uadd16(uint32_t opcode) { // UADD16 Rd,Rn,Rm
     // Unsigned parallel 16-bit addition and set GE flags
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     uint32_t op2 = *registers[opcode & 0xF];
@@ -1143,7 +1252,7 @@ int ArmInterp::uadd16(uint32_t opcode) { // UADD16 Rd,Rn,Rm
 
 int ArmInterp::uqadd16(uint32_t opcode) { // UQADD16 Rd,Rn,Rm
     // Unsigned parallel 16-bit addition with saturation
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     uint32_t op2 = *registers[opcode & 0xF];
@@ -1155,7 +1264,7 @@ int ArmInterp::uqadd16(uint32_t opcode) { // UQADD16 Rd,Rn,Rm
 
 int ArmInterp::uhadd16(uint32_t opcode) { // UHADD16 Rd,Rn,Rm
     // Unsigned parallel 16-bit addition and halve the results
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     uint32_t op2 = *registers[opcode & 0xF];
@@ -1167,7 +1276,7 @@ int ArmInterp::uhadd16(uint32_t opcode) { // UHADD16 Rd,Rn,Rm
 
 int ArmInterp::ssub8(uint32_t opcode) { // SSUB8 Rd,Rn,Rm
     // Signed parallel 8-bit subtraction and set GE flags
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     uint32_t op2 = *registers[opcode & 0xF];
@@ -1182,7 +1291,7 @@ int ArmInterp::ssub8(uint32_t opcode) { // SSUB8 Rd,Rn,Rm
 
 int ArmInterp::qsub8(uint32_t opcode) { // QSUB8 Rd,Rn,Rm
     // Signed parallel 8-bit subtraction with saturation
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     uint32_t op2 = *registers[opcode & 0xF];
@@ -1194,7 +1303,7 @@ int ArmInterp::qsub8(uint32_t opcode) { // QSUB8 Rd,Rn,Rm
 
 int ArmInterp::usub8(uint32_t opcode) { // USUB8 Rd,Rn,Rm
     // Unsigned parallel 8-bit subtraction and set GE flags
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     uint32_t op2 = *registers[opcode & 0xF];
@@ -1209,7 +1318,7 @@ int ArmInterp::usub8(uint32_t opcode) { // USUB8 Rd,Rn,Rm
 
 int ArmInterp::uqsub8(uint32_t opcode) { // UQSUB8 Rd,Rn,Rm
     // Unsigned parallel 8-bit subtraction with saturation
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     uint32_t op2 = *registers[opcode & 0xF];
@@ -1221,20 +1330,20 @@ int ArmInterp::uqsub8(uint32_t opcode) { // UQSUB8 Rd,Rn,Rm
 
 int ArmInterp::ssub16(uint32_t opcode) { // SSUB16 Rd,Rn,Rm
     // Signed parallel 16-bit subtraction and set GE flags
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     uint32_t op2 = *registers[opcode & 0xF];
     int32_t tmp1 = int16_t(op1 >> 0) - int16_t(op2 >> 0);
     int32_t tmp2 = int16_t(op1 >> 16) - int16_t(op2 >> 16);
-    *op0 = ((tmp2 << 16) & 0xFFFF0000) | (tmp1 & 0xFFFF);
+    *op0 = (uint32_t(tmp2) << 16) | (tmp1 & 0xFFFF);
     cpsr = (cpsr & ~0xF0000) | ((tmp1 >= 0) ? 0x30000 : 0) | ((tmp2 >= 0) ? 0xC0000 : 0);
     return 1;
 }
 
 int ArmInterp::qsub16(uint32_t opcode) { // QSUB16 Rd,Rn,Rm
     // Signed parallel 16-bit subtraction with saturation
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     uint32_t op2 = *registers[opcode & 0xF];
@@ -1246,20 +1355,20 @@ int ArmInterp::qsub16(uint32_t opcode) { // QSUB16 Rd,Rn,Rm
 
 int ArmInterp::usub16(uint32_t opcode) { // USUB16 Rd,Rn,Rm
     // Unsigned parallel 16-bit subtraction and set GE flags
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     uint32_t op2 = *registers[opcode & 0xF];
     int32_t tmp1 = int((op1 >> 0) & 0xFFFF) - int((op2 >> 0) & 0xFFFF);
     int32_t tmp2 = int((op1 >> 16) & 0xFFFF) - int((op2 >> 16) & 0xFFFF);
-    *op0 = ((tmp2 << 16) & 0xFFFF0000) | (tmp1 & 0xFFFF);
+    *op0 = (uint32_t(tmp2) << 16) | (tmp1 & 0xFFFF);
     cpsr = (cpsr & ~0xF0000) | ((tmp1 >= 0) ? 0x30000 : 0) | ((tmp2 >= 0) ? 0xC0000 : 0);
     return 1;
 }
 
 int ArmInterp::uqsub16(uint32_t opcode) { // UQSUB16 Rd,Rn,Rm
     // Unsigned parallel 16-bit subtraction with saturation
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     uint32_t op2 = *registers[opcode & 0xF];
@@ -1271,7 +1380,7 @@ int ArmInterp::uqsub16(uint32_t opcode) { // UQSUB16 Rd,Rn,Rm
 
 int ArmInterp::sel(uint32_t opcode) { // SEL Rd,Rn,Rm
     // Select bytes based on GE flags
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
     uint32_t op2 = *registers[opcode & 0xF];
@@ -1283,9 +1392,9 @@ int ArmInterp::sel(uint32_t opcode) { // SEL Rd,Rn,Rm
 
 FORCE_INLINE int ArmInterp::ssat(uint32_t opcode, uint32_t op2) { // SSAT Rd,#sat,op2
     // Signed saturate a 32-bit value within a bit range and set Q flag
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
-    int32_t op1 = (1 << ((opcode >> 16) & 0x1F)) - 1;
+    int32_t op1 = (1U << ((opcode >> 16) & 0x1F)) - 1;
     *op0 = std::max<int32_t>(~op1, std::min<int32_t>(op1, op2));
     cpsr |= (*op0 != op2) << 27; // Q
     return 1;
@@ -1293,9 +1402,9 @@ FORCE_INLINE int ArmInterp::ssat(uint32_t opcode, uint32_t op2) { // SSAT Rd,#sa
 
 FORCE_INLINE int ArmInterp::usat(uint32_t opcode, uint32_t op2) { // USAT Rd,#sat,op2
     // Unsigned saturate a 32-bit value within a bit range and set Q flag
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
-    uint32_t op1 = (1 << ((opcode >> 16) & 0x1F)) - 1;
+    uint32_t op1 = (1U << ((opcode >> 16) & 0x1F)) - 1;
     *op0 = std::max<int32_t>(0, std::min<int32_t>(op1, op2));
     cpsr |= (*op0 != op2) << 27; // Q
     return 1;
@@ -1308,19 +1417,19 @@ int ArmInterp::usatAri(uint32_t opcode) { return usat(opcode, ari(opcode)); } //
 
 int ArmInterp::ssat16(uint32_t opcode) { // SSAT16 Rd,#sat,Rm
     // Signed saturate two 16-bit values within a bit range and set Q flag
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     int16_t op1 = (1 << ((opcode >> 16) & 0xF)) - 1;
     uint32_t op2 = *registers[opcode & 0xF];
     *op0 = std::max<int16_t>(~op1, std::min<int16_t>(op1, op2 >> 0)) & 0xFFFF;
-    *op0 |= std::max<int16_t>(~op1, std::min<int16_t>(op1, op2 >> 16)) << 16;
+    *op0 |= uint32_t(uint16_t(std::max<int16_t>(~op1, std::min<int16_t>(op1, op2 >> 16)))) << 16;
     cpsr |= (*op0 != op2) << 27; // Q
     return 1;
 }
 
 int ArmInterp::usat16(uint32_t opcode) { // USAT16 Rd,#sat,Rm
     // Unsigned saturate two 16-bit values within a bit range and set Q flag
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint16_t op1 = (1 << ((opcode >> 16) & 0xF)) - 1;
     uint32_t op2 = *registers[opcode & 0xF];
@@ -1407,8 +1516,8 @@ int ArmInterp::addSpT(uint16_t opcode) { // ADD Rd,SP,#i
 int ArmInterp::addSpImmT(uint16_t opcode) { // ADD SP,#i
     // Stack pointer addition (THUMB)
     uint32_t *op0 = registers[13];
-    uint32_t op2 = ((opcode & BIT(7)) ? (0 - (opcode & 0x7F)) : (opcode & 0x7F)) << 2;
-    *op0 += op2;
+    uint32_t op2 = (opcode & 0x7F) << 2;
+    *op0 += (opcode & BIT(7)) ? -op2 : op2;
     return 1;
 }
 
@@ -1548,7 +1657,7 @@ int ArmInterp::rorDpT(uint16_t opcode) { // ROR Rd,Rs
     uint32_t *op0 = registers[opcode & 0x7];
     uint32_t op1 = *registers[opcode & 0x7];
     uint8_t op2 = *registers[(opcode >> 3) & 0x7];
-    *op0 = (*op0 << (32 - (op2 & 0x1F))) | (*op0 >> (op2 & 0x1F));
+    *op0 = ROR32(*op0, op2);
     cpsr = (cpsr & ~0xC0000000) | (*op0 & BIT(31)) | ((*op0 == 0) << 30);
     if (op2 > 0) cpsr = (cpsr & ~BIT(29)) | ((bool)(op1 & BIT((op2 - 1) & 0x1F)) << 29);
     return 1;
@@ -1671,7 +1780,7 @@ int ArmInterp::mulDpT(uint16_t opcode) { // MUL Rd,Rs
 
 int ArmInterp::sxtbT(uint16_t opcode) { // SXTB Rd,Rm
     // Sign-extend byte (THUMB)
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[opcode & 0x7];
     uint32_t op1 = *registers[(opcode >> 3) & 0x7];
     *op0 = int8_t(op1);
@@ -1680,7 +1789,7 @@ int ArmInterp::sxtbT(uint16_t opcode) { // SXTB Rd,Rm
 
 int ArmInterp::sxthT(uint16_t opcode) { // SXTH Rd,Rm
     // Sign-extend half-word (THUMB)
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[opcode & 0x7];
     uint32_t op1 = *registers[(opcode >> 3) & 0x7];
     *op0 = int16_t(op1);
@@ -1689,7 +1798,7 @@ int ArmInterp::sxthT(uint16_t opcode) { // SXTH Rd,Rm
 
 int ArmInterp::uxtbT(uint16_t opcode) { // UXTB Rd,Rm
     // Zero-extend byte (THUMB)
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[opcode & 0x7];
     uint32_t op1 = *registers[(opcode >> 3) & 0x7];
     *op0 = uint8_t(op1);
@@ -1698,7 +1807,7 @@ int ArmInterp::uxtbT(uint16_t opcode) { // UXTB Rd,Rm
 
 int ArmInterp::uxthT(uint16_t opcode) { // UXTH Rd,Rm
     // Zero-extend half-word (THUMB)
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[opcode & 0x7];
     uint32_t op1 = *registers[(opcode >> 3) & 0x7];
     *op0 = uint16_t(op1);
@@ -1707,7 +1816,7 @@ int ArmInterp::uxthT(uint16_t opcode) { // UXTH Rd,Rm
 
 int ArmInterp::rev16T(uint16_t opcode) { // REV16 Rd,Rm
     // Reverse byte order of two half-words (THUMB)
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[opcode & 0x7];
     uint32_t op1 = *registers[(opcode >> 3) & 0x7];
     *op0 = ((op1 >> 8) & 0xFF00FF) | ((op1 << 8) & 0xFF00FF00);
@@ -1716,7 +1825,7 @@ int ArmInterp::rev16T(uint16_t opcode) { // REV16 Rd,Rm
 
 int ArmInterp::revshT(uint16_t opcode) { // REVSH Rd,Rm
     // Reverse byte order of half-word and sign-extend (THUMB)
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[opcode & 0x7];
     uint32_t op1 = *registers[(opcode >> 3) & 0x7];
     *op0 = int16_t(((op1 >> 8) & 0xFF) | (op1 << 8));
@@ -1725,7 +1834,7 @@ int ArmInterp::revshT(uint16_t opcode) { // REVSH Rd,Rm
 
 int ArmInterp::revT(uint16_t opcode) { // REV Rd,Rm
     // Reverse byte order of word (THUMB)
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[opcode & 0x7];
     uint32_t op1 = *registers[(opcode >> 3) & 0x7];
     *op0 = BSWAP32(op1);

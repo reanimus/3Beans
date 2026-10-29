@@ -59,12 +59,13 @@ public:
     void writeInputY(uint32_t mask, uint32_t value);
     void writeInputU(uint32_t mask, uint32_t value);
     void writeInputV(uint32_t mask, uint32_t value);
+    void writeInputYuyv(uint32_t mask, uint32_t value);
 
 private:
     Core &core;
     bool id;
 
-    std::deque<uint8_t> inputs[3];
+    std::deque<uint8_t> inputs[4]; // Y, U, V, packed YUYV byte streams.
     std::queue<uint8_t> output;
     uint32_t lineBuf[0x2000] = {};
     uint16_t outputLines = 0;
@@ -83,6 +84,8 @@ private:
     int16_t y2rOffsetB = 0;
     uint16_t y2rAlpha = 0;
 
-    void outputPixel(uint32_t ofs, uint8_t y, uint8_t u, uint8_t v);
+    unsigned inputWidth() const { return y2rWidth ? y2rWidth : 1024; }
+    void outputPixel(uint32_t ofs, unsigned lines, uint8_t y, uint8_t u, uint8_t v);
+    void outputBlock(unsigned pixels);
     void triggerFifo();
 };

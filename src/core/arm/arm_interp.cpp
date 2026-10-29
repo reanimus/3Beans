@@ -49,6 +49,8 @@ void ArmInterp::init() {
 }
 
 void ArmInterp::init(uint32_t entry, uint32_t status) {
+    exclusive = false;
+    pendingAbort = 0; abortDelay = 0;
     setCpsr(status);
     registersUsr[15] = entry;
     flushPipeline();
@@ -63,8 +65,9 @@ void ArmInterp::reset() {
     memset(registersIrq, 0, sizeof(registersIrq));
     memset(registersUnd, 0, sizeof(registersUnd));
     cpsr = spsrFiq = spsrSvc = spsrAbt = spsrIrq = spsrUnd = 0;
-    excValue = excAddress = 0;
+    excAddress = excSize = 0;
     exclusive = event = false;
+    pendingAbort = abortDelay = 0;
     unhalt(BIT(0) | BIT(1));
     init();
 }
@@ -83,6 +86,10 @@ void ArmInterp::stopCycles(Core *core) {
 }
 
 template <bool cores, bool dsp, bool debug> void ArmInterp::runFrame(Core &core) {
+    if (core.i2c.powerRequest()) {
+        core.running.store(false);
+        return;
+    }
     core.running.store(true);
     int cursor = core.schedulerCpu;
     unsigned polls = core.pollInstructions;
@@ -108,9 +115,22 @@ template <bool cores, bool dsp, bool debug> void ArmInterp::runFrame(Core &core)
                     if (debug) core.instructionAddress = core.arms[i].debugPc();
                     int ticks = core.arms[i].runOpcode<debug>();
                     if (debug) core.observingData = false;
-                    core.arms[i].cycles = core.globalCycles + (i == ARM9 ? ticks * 2 : ticks);
+                    ArmInterp& cpu = core.arms[i];
+                    if (i == ARM9) cpu.cycles = core.globalCycles + ticks * 2;
+                    else {
+                        // Carry fractional master cycles across instructions at 2x/3x.
+                        unsigned scaled = ticks + cpu.clockPhase;
+                        cpu.cycles = core.globalCycles + scaled / cpu.clockScale;
+                        cpu.clockPhase = scaled % cpu.clockScale;
+                    }
                     ++cursor;
                     if (debug && (core.afterMask & BIT(i)) && core.afterInstruction(CpuId(i))) {
+                        core.schedulerCpu = cursor;
+                        core.pollInstructions = polls;
+                        return;
+                    }
+                    if (core.i2c.powerRequest()) {
+                        core.running.store(false);
                         core.schedulerCpu = cursor;
                         core.pollInstructions = polls;
                         return;
@@ -129,9 +149,13 @@ template <bool cores, bool dsp, bool debug> void ArmInterp::runFrame(Core &core)
             cursor = 0;
         }
         core.globalCycles = core.events[0].cycles;
-        while (core.events[0].cycles <= core.globalCycles) {
-            (*core.events[0].task)();
+        while (!core.events.empty() && core.events[0].cycles <= core.globalCycles) {
+            // Retire this event before invoking it. A device callback may
+            // cancel/requeue its own task or insert another same-cycle event.
+            // Erasing afterward could erase an unrelated event instead.
+            auto *task = core.events[0].task;
             core.events.erase(core.events.begin());
+            (*task)();
         }
     }
     core.schedulerCpu = cursor;
@@ -139,31 +163,87 @@ template <bool cores, bool dsp, bool debug> void ArmInterp::runFrame(Core &core)
 }
 
 template <bool debug> FORCE_INLINE int ArmInterp::runOpcode() {
+    struct ExecuteScope {
+        bool &flag, previous;
+        ExecuteScope(bool &flag): flag(flag), previous(flag) { flag = true; }
+        ~ExecuteScope() { flag = previous; }
+    } executeScope(executingInstruction);
     if (debug) core.observingData = false;
-    // Push the next opcode through the pipeline
-    uint32_t opcode = pipeline[0];
-    pipeline[0] = pipeline[1];
-
-    // Execute an instruction
-    if (cpsr & BIT(5)) { // THUMB mode
-        // Increment the program counter and fill the pipeline from pointer or fallback
-        pipeline[1] = (((*registers[15] += 2) & 0xFFE) && pcData) ? U8TO16(pcData += 2, 0) : getOpcode16();
-
-        if (debug) core.observingData = true;
-        // Execute a THUMB instruction
-        return (this->*thumbInstrs[(opcode >> 6) & 0x3FF])(opcode);
+    const uint32_t instruction = debugPc();
+    executingAddress = instruction; executingOpcode = 0;
+    if (pendingAbort && !abortDelay && !(cpsr & BIT(8))) {
+        uint32_t status = pendingAbort; pendingAbort = 0;
+        core.cp15.recordFault(id,0,status,false);
+        *registers[15] = instruction + 8 - ((cpsr & BIT(5)) ? 2 : 0);
+        return exception(0x10);
     }
-    else { // ARM mode
-        // Increment the program counter and fill the pipeline from pointer or fallback
-        pipeline[1] = (((*registers[15] += 4) & 0xFFC) && pcData) ? U8TO32(pcData += 4, 0) : getOpcode32();
+    if (abortDelay) --abortDelay;
+    if (pipelineFaults[0]) {
+        core.cp15.recordFault(id, instruction, pipelineFaults[0], true);
+        *registers[15] = instruction + 4 - ((cpsr & BIT(5)) ? 2 : 0);
+        return exception(0x0C);
+    }
+    // Keep faults with their prefetched instructions, including across branches.
+    pipelineFaults[0] = pipelineFaults[1];
+    fetchFault = 0;
+    uint32_t opcode = pipeline[0];
+    executingOpcode = opcode;
+    bool thumb = cpsr & BIT(5);
+    bool thumbBlock = thumb && ((opcode & 0xF000) == 0xC000 ||
+        (opcode & 0xF600) == 0xB400);
+    unsigned baseIndex = thumbBlock ? ((opcode & 0xF000) == 0xC000 ? (opcode >> 8) & 7 : 13) :
+        (opcode >> 16) & 15;
+    uint32_t *baseRegister = registers[baseIndex];
+    uint32_t base = *baseRegister;
+    try {
+        pipeline[0] = pipeline[1];
 
-        if (debug) core.observingData = true;
-        // Execute an ARM instruction based on its condition
-        switch (condition[((opcode >> 24) & 0xF0) | (cpsr >> 28)]) {
-            case 0: return 1; // False
-            case 2: return handleReserved(opcode); // Reserved
-            default: return (this->*armInstrs[((opcode >> 16) & 0xFF0) | ((opcode >> 4) & 0xF)])(opcode);
+        // Execute an instruction
+        if (cpsr & BIT(5)) { // THUMB mode
+            // Increment the program counter and fill the pipeline from pointer or fallback
+            pipeline[1] = (((*registers[15] += 2) & 0x3FE) && pcData) ? U8TO16(pcData += 2, 0) : getOpcode16();
+
+            pipelineFaults[1] = fetchFault;
+            if (debug) core.observingData = true;
+            // Execute a THUMB instruction
+            checkBlockAlignment(opcode, true);
+            return (this->*thumbInstrs[(opcode >> 6) & 0x3FF])(opcode);
         }
+        else { // ARM mode
+            // Increment the program counter and fill the pipeline from pointer or fallback
+            pipeline[1] = (((*registers[15] += 4) & 0x3FC) && pcData) ? U8TO32(pcData += 4, 0) : getOpcode32();
+
+            pipelineFaults[1] = fetchFault;
+            if (debug) core.observingData = true;
+            // Execute an ARM instruction based on its condition
+            switch (condition[((opcode >> 24) & 0xF0) | (cpsr >> 28)]) {
+                case 0: return 1; // False
+                case 2: return handleReserved(opcode); // Reserved
+                default:
+                    if (undefinedCoprocessor(opcode)) return undefinedInstruction();
+                    if ((opcode & 0x0E000090) == 0x00000090 && (opcode & 0x60)) {
+                        // Addressing mode 3: odd doubleword pairs are Undefined
+                        // on both cores. ARM946E-S also rejects P=0,W=1 for all
+                        // six extra load/store forms; MPCore aliases ordinary
+                        // post-indexing. Check before any operand or bus access.
+                        bool oddDouble = !(opcode & BIT(20)) && (opcode & BIT(6)) && (opcode & BIT(12));
+                        bool reserved9 = id == ARM9 && (opcode & (BIT(24) | BIT(21))) == BIT(21);
+                        if (oddDouble || reserved9) return undefinedInstruction();
+                    }
+                    checkBlockAlignment(opcode, false);
+                    return (this->*armInstrs[((opcode >> 16) & 0xFF0) | ((opcode >> 4) & 0xF)])(opcode);
+            }
+        }
+    } catch (const ArmMemoryFault& fault) {
+        // Both CPUs use the base-restored abort model, including block
+        // transfers that updated the base or loaded it before a later fault.
+        if (thumbBlock || (!thumb && ((opcode & 0x0C000000) == 0x04000000 ||
+                       (opcode & 0x0E000000) == 0x08000000 ||
+                       (opcode & 0x0E000090) == 0x00000090)))
+            *baseRegister = base;
+        core.cp15.recordFault(id, fault.address, fault.status, false, fault.write);
+        *registers[15] = instruction + 8 - (thumb ? 2 : 0);
+        return exception(0x10);
     }
 }
 
@@ -173,11 +253,18 @@ uint16_t ArmInterp::getOpcode16() {
         FetchScope(bool &flag): flag(flag), previous(flag) { flag = false; }
         ~FetchScope() { flag = previous; }
     } fetchScope(core.observingData);
-    // Set the opcode pointer or fall back to a regular 16-bit opcode read
-    if (!(pcData = core.cp15.getReadPtr(id, *registers[15])))
-        return core.cp15.read<uint16_t>(id, *registers[15]);
-    pcData += (*registers[15] & 0xFFE);
-    return U8TO16(pcData, 0);
+    fetchFault = 0;
+    try {
+        // Set the opcode pointer or fall back to a regular 16-bit opcode read
+        if (!(pcData = core.cp15.getReadPtr(id, *registers[15])))
+            return core.cp15.readCode<uint16_t>(id, *registers[15]);
+        pcData += (*registers[15] & 0xFFE);
+        return U8TO16(pcData, 0);
+    } catch (const ArmMemoryFault& fault) {
+        pcData = nullptr;
+        fetchFault = fault.status;
+        return 0;
+    }
 }
 
 uint32_t ArmInterp::getOpcode32() {
@@ -186,11 +273,18 @@ uint32_t ArmInterp::getOpcode32() {
         FetchScope(bool &flag): flag(flag), previous(flag) { flag = false; }
         ~FetchScope() { flag = previous; }
     } fetchScope(core.observingData);
-    // Set the opcode pointer or fall back to a regular 32-bit opcode read
-    if (!(pcData = core.cp15.getReadPtr(id, *registers[15])))
-        return core.cp15.read<uint32_t>(id, *registers[15]);
-    pcData += (*registers[15] & 0xFFC);
-    return U8TO32(pcData, 0);
+    fetchFault = 0;
+    try {
+        // Set the opcode pointer or fall back to a regular 32-bit opcode read
+        if (!(pcData = core.cp15.getReadPtr(id, *registers[15])))
+            return core.cp15.readCode<uint32_t>(id, *registers[15]);
+        pcData += (*registers[15] & 0xFFC);
+        return U8TO32(pcData, 0);
+    } catch (const ArmMemoryFault& fault) {
+        pcData = nullptr;
+        fetchFault = fault.status;
+        return 0;
+    }
 }
 
 void ArmInterp::halt(uint8_t mask) {
@@ -212,7 +306,10 @@ void ArmInterp::unhalt(uint8_t mask) {
 int ArmInterp::exception(uint8_t vector) {
     // Switch the CPU mode, save the return address, and jump to the exception vector
     static const uint8_t modes[] = { 0x13, 0x1B, 0x13, 0x17, 0x17, 0x13, 0x12, 0x11 };
-    setCpsr((cpsr & ~0x3F) | BIT(7) | modes[vector >> 2], true); // ARM, interrupts off, new mode
+    uint32_t state = cpsr;
+    if (id != ARM9) state = (state & ~BIT(9)) | ((core.cp15.readReg(id, 1, 0, 0) & BIT(25)) >> 16);
+    setCpsr((state & ~0x3F) | BIT(7) | modes[vector >> 2] |
+        ((id != ARM9 && (vector == 0x0C || vector == 0x10 || vector == 0x18 || vector == 0x1C)) ? BIT(8) : 0), true); // ARM, interrupts off, new mode
     *registers[14] = *registers[15] + ((*spsr & BIT(5)) >> 4);
     *registers[15] = core.cp15.exceptAddrs[id] + vector;
     flushPipeline();
@@ -227,18 +324,21 @@ void ArmInterp::flushPipeline() {
     } fetchScope(core.observingData);
     // Adjust the program counter and refill the pipeline after a jump
     if (cpsr & BIT(5)) { // THUMB mode
-        pipeline[0] = core.cp15.read<uint16_t>(id, *registers[15] &= ~0x1);
-        *registers[15] += 2, pipeline[1] = getOpcode16();
+        *registers[15] &= ~0x1;
+        pipeline[0] = getOpcode16(); pipelineFaults[0] = fetchFault;
+        *registers[15] += 2; pipeline[1] = getOpcode16(); pipelineFaults[1] = fetchFault;
     }
     else { // ARM mode
-        pipeline[0] = core.cp15.read<uint32_t>(id, *registers[15] &= ~0x3);
-        *registers[15] += 4, pipeline[1] = getOpcode32();
+        *registers[15] &= ~0x3;
+        pipeline[0] = getOpcode32(); pipelineFaults[0] = fetchFault;
+        *registers[15] += 4; pipeline[1] = getOpcode32(); pipelineFaults[1] = fetchFault;
     }
 }
 
 void ArmInterp::setCpsr(uint32_t value, bool save) {
     // Swap banked registers if the CPU mode changed
     if ((value & 0x1F) != (cpsr & 0x1F)) {
+        invalidatePc();
         switch (value & 0x1F) {
         case 0x10: // User
         case 0x1F: // System
@@ -322,21 +422,123 @@ void ArmInterp::setCpsr(uint32_t value, bool save) {
     core.interrupts.checkInterrupt(id);
 }
 
+bool ArmInterp::undefinedCoprocessor(uint32_t opcode) const {
+    bool memory = (opcode & 0x0E000000) == 0x0C000000;
+    bool operation = (opcode & 0x0F000000) == 0x0E000000;
+    if (!memory && !operation) return false;
+    unsigned pn = (opcode >> 8) & 15;
+    // No external coprocessors are connected. Only ARM11 has VFP, and its
+    // VFPv2 interface does not accept the unconditional coprocessor forms.
+    if (pn < 14) return id == ARM9 || (pn != 10 && pn != 11) || (opcode >> 28) == 15;
+    // DDI0100I B3.2.1 and DDI0379A 5.6.1: neither internal coprocessor
+    // accepts unconditional instructions. This includes the CP14 debug forms.
+    if ((opcode >> 28) == 15) return true;
+    if (memory) {
+        // Neither implements MCRR/MRRC. ARM946E-S has no CP14 LDC/STC;
+        // measured MPCore DTR transfers ignore N and transfer one word.
+        if (pn == 15 || id == ARM9 || (opcode & 0x0FE00000) == 0x0C400000) return true;
+        return ((opcode >> 12) & 15) != 5 || !(opcode & (BIT(24) | BIT(23) | BIT(21))) ||
+            ((cpsr & 31) == 0x10 && (debugStatus & BIT(12)));
+    }
+    // CP14 exists internally, but ARM946E-S exposes no MRC debug-channel
+    // access: the hardware census rejects every CP14 MRC encoding.
+    if (pn == 14) {
+        // D106/D108 writes confirm the ARM9's absent console DCC as well.
+        if (id == ARM9) return true;
+        if (!(opcode & BIT(4))) return true; // No CDP debug instruction exists.
+        unsigned op = (opcode >> 21) & 7, cn = (opcode >> 16) & 15;
+        unsigned cm = opcode & 15, cp = (opcode >> 5) & 7;
+        bool user = (cpsr & 31) == 0x10;
+        if (!(opcode & BIT(20))) {
+            if (op == 0) {
+                if (cn) return true;
+                if (!cp && cm == 1) return user; // DSCR is privileged.
+                if (!cp && cm == 5) return user && (debugStatus & BIT(12));
+                // Only implemented debug registers are accessible in Monitor
+                // mode. Their execution remains diagnostic, not simulated.
+                bool other = (!cp && cm == 7) ||
+                    ((cp == 4 || cp == 5) && cm < 6) || (cp >= 6 && cm < 2);
+                return !other || user || !(debugStatus & BIT(15));
+            }
+            // Silicon deviation, paired D107/D108: JIDR writes complete and
+            // are ignored in both modes, contrary to DDI0100I A2.10.5.
+            if (op == 7 && !cm && !cp && cn < 4)
+                return user && (cn == 1 || (cn >= 2 && (jazelleOs & 1)));
+            return false; // Unexecuted write banks retain diagnostic handling.
+        }
+        if (op == 0) {
+            if (cn || (user && (debugStatus & BIT(12)))) return true;
+            if (!cp && (cm == 0 || cm == 1 || cm == 5)) return false;
+            bool other = (!cp && cm == 7) ||
+                ((cp == 4 || cp == 5) && cm < 6) || (cp >= 6 && cm < 2);
+            return !other || user || !(debugStatus & BIT(15));
+        }
+        // The full console census also exposes a privileged opcode1=1 bank
+        // and four Jazelle registers (only the ID is User-accessible).
+        if (op == 1) return user || cn;
+        if (op == 7) return cm || cp || cn > 3 || (user && (cn != 0 || (jazelleOs & 1)));
+        return true;
+    }
+    // Both reject CDP; ARM9 also rejects every User-mode CP15 register access.
+    // ARM11 has specific User-accessible registers/barriers decoded separately.
+    return !(opcode & BIT(4)) || (id == ARM9 && (cpsr & 31) == 0x10);
+}
+
 int ArmInterp::handleReserved(uint32_t opcode) {
+    if (undefinedCoprocessor(opcode)) return undefinedInstruction();
     // Check for special opcodes that use the reserved condition code
     if ((opcode & 0xE000000) == 0xA000000)
         return blx(opcode); // BLX label
-    else if ((opcode & 0xC100000) == 0x4100000)
-        return pld(opcode); // PLD address
-    else if ((opcode & 0xFF1FE00) == 0x1000000 && id != ARM9)
-        return cps(opcode); // CPS[IE/ID] AIF,#mode
-    else if ((opcode & 0xE5FFFE0) == 0x84D0500 && id != ARM9)
-        return srs(opcode); // SRS[DA/IA/DB/IB] sp!,#mode
-    else if ((opcode & 0xE50FFFF) == 0x8100A00 && id != ARM9)
-        return rfe(opcode); // RFE[DA/IA/DB/IB] Rn!
-    else if (opcode == 0xF57FF01F && id != ARM9)
-        return clrex(opcode); // CLREX
+    else if ((opcode & 0x0FF00000) == 0x01000000) { // CPS / SETEND
+        if (id == ARM9) return undefinedInstruction();
+        if (opcode & BIT(5)) return undefinedInstruction();
+        // The hardware field census decodes imod=00, mmod=0 as SETEND,
+        // regardless of bit 16 and the other SBZ fields.
+        if (!(opcode & 0xE0000)) {
+            cpsr = (cpsr & ~BIT(9)) | (opcode & BIT(9));
+            return 1;
+        }
+        return cps(opcode);
+    }
+    else if ((opcode & 0x0FF000F0) == 0x05700010)
+        return id == ARM9 ? undefinedInstruction() : clrex(opcode); // SBO/SBZ fields ignored.
+    else if ((opcode & 0x0C70F000) == 0x0450F000 &&
+        (id == ARM9 || (opcode & BIT(24))) && (!(opcode & BIT(25)) || !(opcode & BIT(4))))
+        return pld(opcode); // ARM946E-S also accepts the P=0 PLD shapes.
+    else if (id == ARM9 && (opcode & 0x0FF000F0) == 0x01200070)
+        return bkpt(opcode); // ARM946E-S recognizes the cond=1111 BKPT shape.
+    else if ((opcode & 0xE5FFFE0) == 0x84D0500)
+        return id == ARM9 ? undefinedInstruction() : srs(opcode); // SRS[DA/IA/DB/IB] sp!,#mode
+    else if ((opcode & 0xE50FFFF) == 0x8100A00)
+        return id == ARM9 ? undefinedInstruction() : rfe(opcode); // RFE[DA/IA/DB/IB] Rn!
     return unkArm(opcode);
+}
+
+void ArmInterp::checkBlockAlignment(uint32_t opcode, bool thumb) {
+    if (id == ARM9) return;
+    uint32_t address;
+    bool write;
+    if (!thumb) {
+        if ((opcode & 0x0E000000) != 0x08000000) return;
+        unsigned count = bitCount[opcode & 255] + bitCount[(opcode >> 8) & 255];
+        if (!count) return; // Empty lists are architecturally unpredictable.
+        address = *registers[(opcode >> 16) & 15];
+        if (opcode & BIT(23)) address += (opcode & BIT(24)) ? 4 : 0;
+        else address -= count * 4 - ((opcode & BIT(24)) ? 0 : 4);
+        write = !(opcode & BIT(20));
+    } else if ((opcode & 0xF000) == 0xC000) {
+        if (!(opcode & 255)) return;
+        address = *registers[(opcode >> 8) & 7];
+        write = !(opcode & BIT(11));
+    } else if ((opcode & 0xF600) == 0xB400) { // PUSH/POP, including LR/PC.
+        unsigned count = bitCount[opcode & 255] + bool(opcode & BIT(8));
+        if (!count) return;
+        address = *registers[13];
+        write = !(opcode & BIT(11));
+        if (write) address -= count * 4;
+    } else return;
+    // Check the first bus address before any handler modifies registers or SP.
+    core.cp15.checkNaturalAlignment(id, address, 4, write);
 }
 
 int ArmInterp::undefinedInstruction() {
@@ -351,29 +553,22 @@ int ArmInterp::unhandledInstruction() {
 }
 
 int ArmInterp::unkArm(uint32_t opcode) {
-    // Permanently undefined ARM encoding (UDF #imm16). Keep unimplemented
-    // instructions distinct from architecturally undefined instructions.
-    if ((opcode & 0x0FF000F0) == 0x07F000F0 && (opcode >> 28) != 0xF) {
-        return undefinedInstruction();
-    }
-    // Handle an unknown ARM opcode
+    // Remaining primary/secondary integer slots are Undefined on these cores.
+    // Supported hardware awaiting implementation uses unhandledInstruction().
     if (id == ARM9)
         LOG_CRIT("Unknown ARM9 ARM opcode: 0x%X\n", opcode);
     else
         LOG_CRIT("Unknown ARM11 core %d ARM opcode: 0x%X\n", id, opcode);
-    return unhandledInstruction();
+    return undefinedInstruction();
 }
 
 int ArmInterp::unkThumb(uint16_t opcode) {
-    if ((opcode & 0xFF00) == 0xDE00) { // UDF #imm8
-        return undefinedInstruction();
-    }
     // Handle an unknown THUMB opcode
     if (id == ARM9)
         LOG_CRIT("Unknown ARM9 THUMB opcode: 0x%X\n", opcode);
     else
         LOG_CRIT("Unknown ARM11 core %d THUMB opcode: 0x%X\n", id, opcode);
-    return unhandledInstruction();
+    return undefinedInstruction();
 }
 
 uint32_t ArmInterp::debugReadRegister(const std::string &name) const {

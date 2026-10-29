@@ -61,7 +61,10 @@ void Timers::setMpScale(int scale) {
 void Timers::scheduleMp(CpuId id, int i) {
     // Schedule a timer underflow using its prescaler, with half the ARM11 frequency as a base
     if (~mpTmcnt[id][i] & BIT(0)) return;
-    uint64_t cycles = (uint64_t(mpCounter[id][i]) + 1) * (((mpTmcnt[id][i]) >> 8) + 1) * 2 / mpScale;
+    uint64_t ticks = (uint64_t(mpCounter[id][i]) + 1) * (((mpTmcnt[id][i]) >> 8) + 1) * 2;
+    // Scheduler resolution is one master cycle; round up, never schedule a
+    // zero-delay autoreload loop at 3x with a zero counter.
+    uint64_t cycles = (ticks + mpScale - 1) / mpScale;
     core.schedule(Task(TMR11A_UNDERFLOW0 + id * 2 + i), cycles);
     endCyclesMp[id][i] = core.globalCycles + cycles;
 }
@@ -96,6 +99,9 @@ void Timers::overflowTm(int i) {
     timers[i] = tmCntL[i];
     if (tmCntH[i] & BIT(6))
         core.interrupts.sendInterrupt(ARM9, i + 8);
+    // NDMA timer startup modes are overflow events, independent of timer IRQs.
+    core.ndma.setDrq(i);
+    core.ndma.clearDrq(i);
 
     // Schedule the next timer overflow if not in count-up mode
     if (!countUp[i]) {
@@ -105,7 +111,7 @@ void Timers::overflowTm(int i) {
     }
 
     // If the next timer is in count-up mode, increment it now
-    if (i < 3 && countUp[i + 1] && ++timers[i + 1] == 0)
+    if (i < 3 && countUp[i + 1] && (tmCntH[i + 1] & BIT(7)) && ++timers[i + 1] == 0)
         overflowTm(i + 1);
 }
 
@@ -113,7 +119,9 @@ uint32_t Timers::readMpCounter(CpuId id, int i) {
     // Read one of an ARM11 core's counters, updating it if it's running on the scheduler
     if (mpTmcnt[id][i] & BIT(0)) {
         uint64_t value = std::max<int64_t>(0, endCyclesMp[id][i] - core.globalCycles);
-        mpCounter[id][i] = (value / (((mpTmcnt[id][i]) >> 8) + 1) * mpScale / 2);
+        uint64_t divisor = (((mpTmcnt[id][i]) >> 8) + 1) * 2;
+        uint64_t ticks = (value * mpScale + divisor - 1) / divisor;
+        mpCounter[id][i] = std::min<uint64_t>(mpCounter[id][i], ticks ? ticks - 1 : 0);
     }
     return mpCounter[id][i];
 }
@@ -193,7 +201,9 @@ void Timers::writeTmCntH(int i, uint16_t mask, uint16_t value) {
     // Write to one of the TMCNT_H registers
     mask &= 0xC7;
     tmCntH[i] = (tmCntH[i] & ~mask) | (value & mask);
+    bool oldCountUp = countUp[i];
     countUp[i] = (i > 0 && (tmCntH[i] & BIT(2)));
+    dirty |= oldCountUp != countUp[i];
 
     // Update the timer shift based on its prescaler, with half the ARM9 frequency as a base
     uint8_t shift = ((tmCntH[i] & 0x3) && !countUp[i]) ? (6 + ((tmCntH[i] & 0x3) << 1)) : 2;
@@ -201,6 +211,10 @@ void Timers::writeTmCntH(int i, uint16_t mask, uint16_t value) {
         shifts[i] = shift;
         dirty = true;
     }
+
+    // Retire old scheduled events when stopping or changing the clock source.
+    if (dirty || !(tmCntH[i] & BIT(7)) || countUp[i])
+        core.cancel(Task(TMR9_OVERFLOW0 + i));
 
     // Schedule a timer overflow if the timer changed and isn't in count-up mode
     if (dirty && (tmCntH[i] & BIT(7)) && !countUp[i]) {

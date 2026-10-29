@@ -99,16 +99,16 @@ void DspHle::update() {
 
     case STATE_RECEIVE1:
         // Check if the resume command was received through pipe 2
-        if (core.memory.read<uint16_t>(ARM11, frameBase + (PIPE2_IN << 1)) == 2 && canRestore) {
+        if (core.deviceRead<uint16_t>("DSP-HLE", ARM11, frameBase + (PIPE2_IN << 1)) == 2 && canRestore) {
             // Read the save state address and clear it
-            uint32_t address = core.memory.read<uint32_t>(ARM11, 0x1FF40000 + (SAVE_STATE << 1));
-            core.memory.write<uint32_t>(ARM11, 0x1FF40000 + (SAVE_STATE << 1), 0);
+            uint32_t address = core.deviceRead<uint32_t>("DSP-HLE", ARM11, 0x1FF40000 + (SAVE_STATE << 1));
+            core.deviceWrite<uint32_t>("DSP-HLE", ARM11, 0x1FF40000 + (SAVE_STATE << 1), 0);
 
             // Restore DSP state from the address if it's valid
             if (address >= 0x1FF68000 && address < 0x1FF70000) {
                 LOG_INFO("Restoring HLE DSP state from 0x%X\n", address);
                 for (uint32_t i = 0; i < sizeof(inputs); i += 4)
-                    ((uint32_t*)inputs)[i / 4] = core.memory.read<uint32_t>(ARM11, address + i);
+                    ((uint32_t*)inputs)[i / 4] = core.deviceRead<uint32_t>("DSP-HLE", ARM11, address + i);
             }
         }
 
@@ -177,8 +177,8 @@ void DspHle::update() {
         // Write DSP state to untouched memory and its address to saved memory
         LOG_INFO("Saving HLE DSP state to 0x%X\n", saveAddress);
         for (uint32_t i = 0; i < sizeof(inputs); i += 4)
-            core.memory.write<uint32_t>(ARM11, saveAddress + i, ((uint32_t*)inputs)[i / 4]);
-        core.memory.write<uint32_t>(ARM11, 0x1FF40000 + (SAVE_STATE << 1), saveAddress);
+            core.deviceWrite<uint32_t>("DSP-HLE", ARM11, saveAddress + i, ((uint32_t*)inputs)[i / 4]);
+        core.deviceWrite<uint32_t>("DSP-HLE", ARM11, 0x1FF40000 + (SAVE_STATE << 1), saveAddress);
 
         // Adjust the address for next save, within untouched memory bounds
         saveAddress += (sizeof(inputs) + 0x3) & ~0x3;
@@ -303,22 +303,22 @@ void DspHle::processFrame() {
                     int32_t value;
                     switch (input.format & 0xF) {
                     case 0x0: case 0x1: case 0x3: // PCM8 mono
-                        value = core.memory.read<uint8_t>(ARM11, cur.address + position);
+                        value = core.deviceRead<uint8_t>("DSP-HLE", ARM11, cur.address + position);
                         samples[j][0] += input.volume[0] * int16_t(value << 8);
                         samples[j][1] += input.volume[1] * int16_t(value << 8);
                         break;
                     case 0x2: // PCM8 stereo
-                        value = core.memory.read<uint16_t>(ARM11, cur.address + position * 2);
+                        value = core.deviceRead<uint16_t>("DSP-HLE", ARM11, cur.address + position * 2);
                         samples[j][0] += input.volume[0] * int16_t(value << 8);
                         samples[j][1] += input.volume[1] * int16_t(value & 0xFF00);
                         break;
                     case 0x4: case 0x5: case 0x7: // PCM16 mono
-                        value = core.memory.read<uint16_t>(ARM11, cur.address + position * 2);
+                        value = core.deviceRead<uint16_t>("DSP-HLE", ARM11, cur.address + position * 2);
                         samples[j][0] += input.volume[0] * int16_t(value);
                         samples[j][1] += input.volume[1] * int16_t(value);
                         break;
                     case 0x6: // PCM16 stereo
-                        value = core.memory.read<uint32_t>(ARM11, cur.address + position * 4);
+                        value = core.deviceRead<uint32_t>("DSP-HLE", ARM11, cur.address + position * 4);
                         samples[j][0] += input.volume[0] * int16_t(value >> 0);
                         samples[j][1] += input.volume[1] * int16_t(value >> 16);
                         break;
@@ -326,8 +326,8 @@ void DspHle::processFrame() {
                         value = cur.adpcmPrev[0];
                         for (uint32_t p = position; p < uint32_t(input.position); p++) {
                             uint32_t block = (p / 14) * 8, sample = p % 14;
-                            uint8_t header = core.memory.read<uint8_t>(ARM11, cur.address + block) & 0x7F;
-                            int8_t nybble = core.memory.read<uint8_t>(ARM11, cur.address + block + sample / 2 + 1);
+                            uint8_t header = core.deviceRead<uint8_t>("DSP-HLE", ARM11, cur.address + block) & 0x7F;
+                            int8_t nybble = core.deviceRead<uint8_t>("DSP-HLE", ARM11, cur.address + block + sample / 2 + 1);
                             uint8_t shift = (header & 0xF) + 11;
                             int16_t *coeffs = input.adpcmCoeffs[header >> 4];
                             nybble = int8_t(nybble << ((sample & 0x1) ? 4 : 0)) >> 4;
@@ -396,14 +396,14 @@ void DspHle::processFrame() {
 
 uint16_t DspHle::readData(uint16_t address) {
     // Read a value from the previous frame and forward it to the next one
-    uint16_t value = core.memory.read<uint16_t>(ARM11, (frameBase ^ 0x20000) + (address << 1));
+    uint16_t value = core.deviceRead<uint16_t>("DSP-HLE", ARM11, (frameBase ^ 0x20000) + (address << 1));
     writeData(address, value);
     return value;
 }
 
 void DspHle::writeData(uint16_t address, uint16_t value) {
     // Write a value to the current frame's data block
-    core.memory.write<uint16_t>(ARM11, frameBase + (address << 1), value);
+    core.deviceWrite<uint16_t>("DSP-HLE", ARM11, frameBase + (address << 1), value);
 }
 
 void DspHle::sendResponse(int i, uint16_t value) {
@@ -436,6 +436,10 @@ void DspHle::updateSemaIrq() {
 }
 
 uint16_t DspHle::readPdata() {
+    // Match the LLE fallback for an undocumented empty read, without corrupting
+    // the host queue or changing the transfer/status state.
+    if (readFifo.empty()) return 0;
+
     // Pop a value from the read FIFO and update status bits
     uint16_t value = readFifo.front();
     readFifo.pop();
@@ -462,9 +466,9 @@ uint16_t DspHle::readRep(int i) {
 void DspHle::writePdata(uint16_t mask, uint16_t value) {
     // Write a value to DMA instantly and adjust the address
     switch (uint8_t area = dspPcfg >> 12) {
-        case 7: core.memory.write<uint16_t>(ARM11, dspPadr & ~0x1, value); break; // AHBM
-        case 5: core.memory.write<uint16_t>(ARM11, 0x1FF00000 + (dspPadr << 1), value); break; // Code
-        case 0: core.memory.write<uint16_t>(ARM11, 0x1FF40000 + (dspPadr << 1), value); break; // Data
+        case 7: core.deviceWrite<uint16_t>("DSP-HLE", ARM11, dspPadr & ~0x1, value); break; // AHBM
+        case 5: core.deviceWrite<uint16_t>("DSP-HLE", ARM11, 0x1FF00000 + (dspPadr << 1), value); break; // Code
+        case 0: core.deviceWrite<uint16_t>("DSP-HLE", ARM11, 0x1FF40000 + (dspPadr << 1), value); break; // Data
     default:
         LOG_CRIT("Attempted DSP DMA read from unknown area: %d\n", area);
         break;
@@ -495,9 +499,9 @@ void DspHle::writePcfg(uint16_t mask, uint16_t value) {
         // Fill the read DMA with all values instantly and adjust the address
         for (int i = 0; i < len; i++) {
             switch (uint8_t area = dspPcfg >> 12) {
-                case 7: readFifo.push(core.memory.read<uint16_t>(ARM11, dspPadr & ~0x1)); break; // AHBM
-                case 5: readFifo.push(core.memory.read<uint16_t>(ARM11, 0x1FF00000 + (dspPadr << 1))); break; // Code
-                case 0: readFifo.push(core.memory.read<uint16_t>(ARM11, 0x1FF40000 + (dspPadr << 1))); break; // Data
+                case 7: readFifo.push(core.deviceRead<uint16_t>("DSP-HLE", ARM11, dspPadr & ~0x1)); break; // AHBM
+                case 5: readFifo.push(core.deviceRead<uint16_t>("DSP-HLE", ARM11, 0x1FF00000 + (dspPadr << 1))); break; // Code
+                case 0: readFifo.push(core.deviceRead<uint16_t>("DSP-HLE", ARM11, 0x1FF40000 + (dspPadr << 1))); break; // Data
             default:
                 LOG_CRIT("Attempted DSP DMA read from unknown area: %d\n", area);
                 readFifo.push(0);

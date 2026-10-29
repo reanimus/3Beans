@@ -78,7 +78,13 @@
           wxWidgets = mkWxWidgets pkgs;
 
           # The Makefile defaults to g++, which is not in the Nix stdenv
-          makeFlags = [ "CXX=${pkgs.stdenv.cc.targetPrefix}c++" ];
+          makeFlags = [
+            "CXX=${pkgs.stdenv.cc.targetPrefix}c++"
+          ];
+          # The filtered source has no .git; preserve flake provenance explicitly.
+          BUILD_REVISION = self.rev or (pkgs.lib.removeSuffix "-dirty" (self.dirtyRev or "unknown"));
+          BUILD_DIRTY = if self ? rev then "clean" else if self ? dirtyRev then "dirty" else "unknown";
+          SOURCE_DATE_EPOCH = toString (self.lastModified or 0);
 
           enableParallelBuilding = true;
           doCheck = true;

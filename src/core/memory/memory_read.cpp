@@ -24,6 +24,8 @@ template uint16_t Memory::ioRead(CpuId, uint32_t);
 template uint32_t Memory::ioRead(CpuId, uint32_t);
 
 template <typename T> T Memory::ioRead(CpuId id, uint32_t address) {
+    const CpuId accessCpu = id;
+    const uint32_t accessAddress = address;
     // MPCore exposes fixed CPU-interface aliases as well as the caller's bank
     // at +0x100 (ARM11 MPCore TRM, table 9-1). The alias selects the target CPU,
     // including side effects such as interrupt acknowledgement.
@@ -36,10 +38,18 @@ template <typename T> T Memory::ioRead(CpuId id, uint32_t address) {
     if (id != ARM9 && (address >> 12) == 0x10203)
         address &= 0xFFFFF03F;
 
+    // GPU external control and copy registers have 256-byte aliases.
+    if (id != ARM9 && ((address >= 0x10400100 && address < 0x10400400) ||
+                      (address >= 0x10400D00 && address < 0x10401000))) address &= ~0x300U;
+
     // Read a value from one or more I/O registers
     T value = 0;
     for (uint32_t i = 0; i < sizeof(T);) {
         uint32_t base = address + i, size, data;
+
+        if (core.legacy.readRegister(id, base & ~3U, data)) {
+            base &= 3; size = 4; goto next;
+        }
 
         // Check registers that are shared between CPUs
         switch (base) {
@@ -223,6 +233,17 @@ template <typename T> T Memory::ioRead(CpuId id, uint32_t address) {
             DEF_IO16(0x1013201C, data = core.y2rs[1].readOffsetG()) // Y2R1_OFFSET_G
             DEF_IO16(0x1013201E, data = core.y2rs[1].readOffsetB()) // Y2R1_OFFSET_B
             DEF_IO16(0x10132020, data = core.y2rs[1].readAlpha()) // Y2R1_ALPHA
+            DEF_IO16(0x10147000, data = core.input.readGpioData0()) // GPIO_DATA0
+            DEF_IO08(0x10147010, data = core.input.readGpioData(Input::GPIO2)) // GPIO_GPIO2_DATA
+            DEF_IO08(0x10147011, data = core.input.readGpioDirection(Input::GPIO2)) // GPIO_GPIO2_DIRECTION
+            DEF_IO08(0x10147012, data = core.input.readGpioEdge(Input::GPIO2)) // GPIO_GPIO2_EDGE
+            DEF_IO08(0x10147013, data = core.input.readGpioEnable(Input::GPIO2)) // GPIO_GPIO2_ENABLE
+            DEF_IO16(0x10147020, data = core.input.readGpioData(Input::GPIO3)) // GPIO_GPIO3_DATA
+            DEF_IO16(0x10147022, data = core.input.readGpioDirection(Input::GPIO3)) // GPIO_GPIO3_DIRECTION
+            DEF_IO16(0x10147024, data = core.input.readGpioEdge(Input::GPIO3)) // GPIO_GPIO3_EDGE
+            DEF_IO16(0x10147026, data = core.input.readGpioEnable(Input::GPIO3)) // GPIO_GPIO3_ENABLE
+            DEF_IO16(0x10147014, data = core.input.readGpioFixedOutput(0)) // GPIO_FIXED_OUTPUT0
+            DEF_IO16(0x10147028, data = core.input.readGpioFixedOutput(1)) // GPIO_FIXED_OUTPUT1
             DEF_IO08(0x10140000, data = readCfg11Wram32kCode(0)) // CFG11_WRAM_32K_CODE0
             DEF_IO08(0x10140001, data = readCfg11Wram32kCode(1)) // CFG11_WRAM_32K_CODE1
             DEF_IO08(0x10140002, data = readCfg11Wram32kCode(2)) // CFG11_WRAM_32K_CODE2
@@ -239,6 +260,8 @@ template <typename T> T Memory::ioRead(CpuId id, uint32_t address) {
             DEF_IO08(0x1014000D, data = readCfg11Wram32kData(5)) // CFG11_WRAM_32K_DATA5
             DEF_IO08(0x1014000E, data = readCfg11Wram32kData(6)) // CFG11_WRAM_32K_DATA6
             DEF_IO08(0x1014000F, data = readCfg11Wram32kData(7)) // CFG11_WRAM_32K_DATA7
+            DEF_IO32(0x10140100, data = readCfg11NullpageCnt()) // CFG11_NULLPAGE_CNT
+            DEF_IO32(0x10140410, data = readCfg11CdmaPeripherals()) // CFG11_CDMA_PERIPHERALS
             DEF_IO32(0x10140420, data = readCfg11BrOverlayCnt()) // CFG11_BR_OVERLAY_CNT
             DEF_IO32(0x10140424, data = readCfg11BrOverlayVal()) // CFG11_BR_OVERLAY_VAL
             DEF_IO16(0x10140FFC, data = core.interrupts.readCfg11Socinfo()) // CFG11_SOCINFO
@@ -276,6 +299,7 @@ template <typename T> T Memory::ioRead(CpuId id, uint32_t address) {
             switch (base) {
                 DEF_IO32(0x10200000, data = core.cdmas[CDMA0].readCsr(8)) // CDMA0_DSR
                 DEF_IO32(0x10200004, data = core.cdmas[CDMA0].readCpc(8)) // CDMA0_DPC
+                DEF_IO32(0x10200E00, data = core.cdmas[CDMA0].readCr0()) // CDMA0_CR0
                 DEF_IO32(0x10200020, data = core.cdmas[CDMA0].readInten()) // CDMA0_INTEN
                 DEF_IO32(0x10200024, data = core.cdmas[CDMA0].readIntEventRis()) // CDMA0_INT_EVENT_RIS
                 DEF_IO32(0x10200028, data = core.cdmas[CDMA0].readIntmis()) // CDMA0_INTMIS
@@ -371,6 +395,7 @@ template <typename T> T Memory::ioRead(CpuId id, uint32_t address) {
                 DEF_IO16(0x10203034, data = core.dsp->readRep(2)) // DSP_REP2
                 DEF_IO32(0x10206000, data = core.cdmas[CDMA1].readCsr(8)) // CDMA1_DSR
                 DEF_IO32(0x10206004, data = core.cdmas[CDMA1].readCpc(8)) // CDMA1_DPC
+                DEF_IO32(0x10206E00, data = core.cdmas[CDMA1].readCr0()) // CDMA1_CR0
                 DEF_IO32(0x10206020, data = core.cdmas[CDMA1].readInten()) // CDMA1_INTEN
                 DEF_IO32(0x10206024, data = core.cdmas[CDMA1].readIntEventRis()) // CDMA1_INT_EVENT_RIS
                 DEF_IO32(0x10206028, data = core.cdmas[CDMA1].readIntmis()) // CDMA1_INTMIS
@@ -533,12 +558,71 @@ template <typename T> T Memory::ioRead(CpuId id, uint32_t address) {
                 DEF_IO32(0x10400024, data = core.gpu.readFillDstEnd(1)) // GPU_FILL1_DST_END
                 DEF_IO32(0x10400028, data = core.gpu.readFillData(1)) // GPU_FILL1_DATA
                 DEF_IO32(0x1040002C, data = core.gpu.readFillCnt(1)) // GPU_FILL1_CNT
+                DEF_IO32(0x10400034, data = core.gpu.readPscIrqStat()) // PSC_IRQ_STAT
+                DEF_IO32(0x10400400, data = core.pdc.readTiming(0, 0x0)) // PDC0 timing/state
+                DEF_IO32(0x10400404, data = core.pdc.readTiming(0, 0x1)) // PDC0 timing/state
+                DEF_IO32(0x10400408, data = core.pdc.readTiming(0, 0x2)) // PDC0 timing/state
+                DEF_IO32(0x1040040C, data = core.pdc.readTiming(0, 0x3)) // PDC0 timing/state
+                DEF_IO32(0x10400410, data = core.pdc.readTiming(0, 0x4)) // PDC0 timing/state
+                DEF_IO32(0x10400414, data = core.pdc.readTiming(0, 0x5)) // PDC0 timing/state
+                DEF_IO32(0x10400418, data = core.pdc.readTiming(0, 0x6)) // PDC0 timing/state
+                DEF_IO32(0x1040041C, data = core.pdc.readTiming(0, 0x7)) // PDC0 timing/state
+                DEF_IO32(0x10400420, data = core.pdc.readTiming(0, 0x8)) // PDC0 timing/state
+                DEF_IO32(0x10400424, data = core.pdc.readTiming(0, 0x9)) // PDC0 timing/state
+                DEF_IO32(0x10400428, data = core.pdc.readTiming(0, 0xA)) // PDC0 timing/state
+                DEF_IO32(0x1040042C, data = core.pdc.readTiming(0, 0xB)) // PDC0 timing/state
+                DEF_IO32(0x10400430, data = core.pdc.readTiming(0, 0xC)) // PDC0 timing/state
+                DEF_IO32(0x10400434, data = core.pdc.readTiming(0, 0xD)) // PDC0 timing/state
+                DEF_IO32(0x10400438, data = core.pdc.readTiming(0, 0xE)) // PDC0 timing/state
+                DEF_IO32(0x1040043C, data = core.pdc.readTiming(0, 0xF)) // PDC0 timing/state
+                DEF_IO32(0x10400440, data = core.pdc.readTiming(0, 0x10)) // PDC0 timing/state
+                DEF_IO32(0x10400444, data = core.pdc.readTiming(0, 0x11)) // PDC0 timing/state
+                DEF_IO32(0x10400448, data = core.pdc.readTiming(0, 0x12)) // PDC0 timing/state
+                DEF_IO32(0x1040044C, data = core.pdc.readTiming(0, 0x13)) // PDC0 timing/state
+                DEF_IO32(0x1040045C, data = core.pdc.readTiming(0, 0x17)) // PDC0 timing/state
+                DEF_IO32(0x10400460, data = core.pdc.readTiming(0, 0x18)) // PDC0 timing/state
+                DEF_IO32(0x10400464, data = core.pdc.readTiming(0, 0x19)) // PDC0 timing/state
+                DEF_IO32(0x10400450, data = 0) // PDC0 beam counter (not yet timed)
+                DEF_IO32(0x10400454, data = 0) // PDC0 beam counter (not yet timed)
+                DEF_IO32(0x10400480, data = 0) // PDC0 LUT
+                DEF_IO32(0x10400484, data = core.pdc.readLutData(0)) // PDC0 LUT
+                DEF_IO32(0x10400494, data = core.pdc.readFramebufRt(0, 0)) // PDC0 framebuffer B
+                DEF_IO32(0x10400498, data = core.pdc.readFramebufRt(0, 1)) // PDC0 framebuffer B
                 DEF_IO32(0x10400468, data = core.pdc.readFramebufLt0(0)) // PDC0_FRAMEBUF_LT0
                 DEF_IO32(0x1040046C, data = core.pdc.readFramebufLt1(0)) // PDC0_FRAMEBUF_LT1
                 DEF_IO32(0x10400470, data = core.pdc.readFramebufFormat(0)) // PDC0_FRAMEBUF_FORMAT
                 DEF_IO32(0x10400474, data = core.pdc.readInterruptType(0)) // PDC0_INTERRUPT_TYPE
                 DEF_IO32(0x10400478, data = core.pdc.readFramebufSelAck(0)) // PDC0_FRAMEBUF_SEL_ACK
                 DEF_IO32(0x10400490, data = core.pdc.readFramebufStep(0)) // PDC0_FRAMEBUF_STEP
+                DEF_IO32(0x10400500, data = core.pdc.readTiming(1, 0x0)) // PDC1 timing/state
+                DEF_IO32(0x10400504, data = core.pdc.readTiming(1, 0x1)) // PDC1 timing/state
+                DEF_IO32(0x10400508, data = core.pdc.readTiming(1, 0x2)) // PDC1 timing/state
+                DEF_IO32(0x1040050C, data = core.pdc.readTiming(1, 0x3)) // PDC1 timing/state
+                DEF_IO32(0x10400510, data = core.pdc.readTiming(1, 0x4)) // PDC1 timing/state
+                DEF_IO32(0x10400514, data = core.pdc.readTiming(1, 0x5)) // PDC1 timing/state
+                DEF_IO32(0x10400518, data = core.pdc.readTiming(1, 0x6)) // PDC1 timing/state
+                DEF_IO32(0x1040051C, data = core.pdc.readTiming(1, 0x7)) // PDC1 timing/state
+                DEF_IO32(0x10400520, data = core.pdc.readTiming(1, 0x8)) // PDC1 timing/state
+                DEF_IO32(0x10400524, data = core.pdc.readTiming(1, 0x9)) // PDC1 timing/state
+                DEF_IO32(0x10400528, data = core.pdc.readTiming(1, 0xA)) // PDC1 timing/state
+                DEF_IO32(0x1040052C, data = core.pdc.readTiming(1, 0xB)) // PDC1 timing/state
+                DEF_IO32(0x10400530, data = core.pdc.readTiming(1, 0xC)) // PDC1 timing/state
+                DEF_IO32(0x10400534, data = core.pdc.readTiming(1, 0xD)) // PDC1 timing/state
+                DEF_IO32(0x10400538, data = core.pdc.readTiming(1, 0xE)) // PDC1 timing/state
+                DEF_IO32(0x1040053C, data = core.pdc.readTiming(1, 0xF)) // PDC1 timing/state
+                DEF_IO32(0x10400540, data = core.pdc.readTiming(1, 0x10)) // PDC1 timing/state
+                DEF_IO32(0x10400544, data = core.pdc.readTiming(1, 0x11)) // PDC1 timing/state
+                DEF_IO32(0x10400548, data = core.pdc.readTiming(1, 0x12)) // PDC1 timing/state
+                DEF_IO32(0x1040054C, data = core.pdc.readTiming(1, 0x13)) // PDC1 timing/state
+                DEF_IO32(0x1040055C, data = core.pdc.readTiming(1, 0x17)) // PDC1 timing/state
+                DEF_IO32(0x10400560, data = core.pdc.readTiming(1, 0x18)) // PDC1 timing/state
+                DEF_IO32(0x10400564, data = core.pdc.readTiming(1, 0x19)) // PDC1 timing/state
+                DEF_IO32(0x10400550, data = 0) // PDC1 beam counter (not yet timed)
+                DEF_IO32(0x10400554, data = 0) // PDC1 beam counter (not yet timed)
+                DEF_IO32(0x10400580, data = 0) // PDC1 LUT
+                DEF_IO32(0x10400584, data = core.pdc.readLutData(1)) // PDC1 LUT
+                DEF_IO32(0x10400594, data = core.pdc.readFramebufRt(1, 0)) // PDC1 framebuffer B
+                DEF_IO32(0x10400598, data = core.pdc.readFramebufRt(1, 1)) // PDC1 framebuffer B
                 DEF_IO32(0x10400568, data = core.pdc.readFramebufLt0(1)) // PDC1_FRAMEBUF_LT0
                 DEF_IO32(0x1040056C, data = core.pdc.readFramebufLt1(1)) // PDC1_FRAMEBUF_LT1
                 DEF_IO32(0x10400570, data = core.pdc.readFramebufFormat(1)) // PDC1_FRAMEBUF_FORMAT
@@ -857,9 +941,17 @@ template <typename T> T Memory::ioRead(CpuId id, uint32_t address) {
                 DEF_IO32(0x10401AEC, data = core.gpu.readVshAttrIdsL()) // GPU_VSH_ATTR_IDS_L
                 DEF_IO32(0x10401AF0, data = core.gpu.readVshAttrIdsH()) // GPU_VSH_ATTR_IDS_H
                 DEF_IO32(0x10401AF4, data = core.gpu.readVshOutMask()) // GPU_VSH_OUT_MASK
+                DEF_IO32(0x17E01D00, data = core.interrupts.readMpLine(0)) // MP_LINE0
+                DEF_IO32(0x17E01D04, data = core.interrupts.readMpLine(1)) // MP_LINE1
+                DEF_IO32(0x17E01D08, data = core.interrupts.readMpLine(2)) // MP_LINE2
+                DEF_IO32(0x17E01D0C, data = core.interrupts.readMpLine(3)) // MP_LINE3
+                DEF_IO32(0x17E00000, data = core.interrupts.readMpScuControl()) // MP_SCU_CONTROL
                 DEF_IO32(0x17E00004, data = core.interrupts.readMpScuConfig()) // MP_SCU_CONFIG
+                DEF_IO32(0x17E0000C, data = 0) // MP_SCU_INVALIDATE_ALL (duplicate tags are not simulated)
                 DEF_IO32(0x17E00100, data = core.interrupts.readMpIle(id)) // MP_ILE
                 DEF_IO32(0x17E00104, data = core.interrupts.readMpPrioMask(id)) // MP_PRIO_MASK
+                DEF_IO32(0x17E00108, data = core.interrupts.readMpBinary(id)) // MP_BINARY
+                DEF_IO32(0x17E00114, data = core.interrupts.readMpRunning(id)) // MP_RUNNING
                 DEF_IO32(0x17E0010C, data = core.interrupts.readMpAck(id)) // MP_ACK
                 DEF_IO32(0x17E00118, data = core.interrupts.readMpPending(id)) // MP_PENDING
                 DEF_IO32(0x17E00600, data = core.timers.readMpReload(id, 0)) // MP_RELOAD0
@@ -902,6 +994,22 @@ template <typename T> T Memory::ioRead(CpuId id, uint32_t address) {
                 DEF_IO32(0x17E00A24, data = core.timers.readMpCounter(ARM11D, 1)) // MP3_COUNTER1
                 DEF_IO32(0x17E00A28, data = core.timers.readMpTmcnt(ARM11D, 1)) // MP3_TMCNT1
                 DEF_IO32(0x17E00A2C, data = core.timers.readMpTmirq(ARM11D, 1)) // MP3_TMIRQ1
+                DEF_IO32(0x17E01C00, data = core.interrupts.readMpConfig(id, 0)) // MP_CONFIG0
+                DEF_IO32(0x17E01C04, data = core.interrupts.readMpConfig(id, 1)) // MP_CONFIG1
+                DEF_IO32(0x17E01C08, data = core.interrupts.readMpConfig(id, 2)) // MP_CONFIG2
+                DEF_IO32(0x17E01C0C, data = core.interrupts.readMpConfig(id, 3)) // MP_CONFIG3
+                DEF_IO32(0x17E01C10, data = core.interrupts.readMpConfig(id, 4)) // MP_CONFIG4
+                DEF_IO32(0x17E01C14, data = core.interrupts.readMpConfig(id, 5)) // MP_CONFIG5
+                DEF_IO32(0x17E01C18, data = core.interrupts.readMpConfig(id, 6)) // MP_CONFIG6
+                DEF_IO32(0x17E01C1C, data = core.interrupts.readMpConfig(id, 7)) // MP_CONFIG7
+                DEF_IO32(0x17E01C20, data = core.interrupts.readMpConfig(id, 8)) // MP_CONFIG8
+                DEF_IO32(0x17E01C24, data = core.interrupts.readMpConfig(id, 9)) // MP_CONFIG9
+                DEF_IO32(0x17E01C28, data = core.interrupts.readMpConfig(id, 10)) // MP_CONFIG10
+                DEF_IO32(0x17E01C2C, data = core.interrupts.readMpConfig(id, 11)) // MP_CONFIG11
+                DEF_IO32(0x17E01C30, data = core.interrupts.readMpConfig(id, 12)) // MP_CONFIG12
+                DEF_IO32(0x17E01C34, data = core.interrupts.readMpConfig(id, 13)) // MP_CONFIG13
+                DEF_IO32(0x17E01C38, data = core.interrupts.readMpConfig(id, 14)) // MP_CONFIG14
+                DEF_IO32(0x17E01C3C, data = core.interrupts.readMpConfig(id, 15)) // MP_CONFIG15
                 DEF_IO32(0x17E01000, data = core.interrupts.readMpIge()) // MP_IGE
                 DEF_IO32(0x17E01004, data = core.interrupts.readMpCtrlType()) // MP_CTRL_TYPE
                 DEF_IO32(0x17E01100, data = core.interrupts.readMpIe(0)) // MP_IE0
@@ -1191,6 +1299,7 @@ template <typename T> T Memory::ioRead(CpuId id, uint32_t address) {
                 DEF_IO16(0x10000FFC, data = core.interrupts.readCfg11Socinfo()) // CFG9_MPCORECFG
                 DEF_IO32(0x10001000, data = core.interrupts.readIrqIe()) // IRQ_IE
                 DEF_IO32(0x10001004, data = core.interrupts.readIrqIf()) // IRQ_IF
+                DEF_IO32(0x10002000, data = core.ndma.readGcnt()) // NDMAGCNT
                 DEF_IO32(0x10002004, data = core.ndma.readSad(0)) // NDMA0SAD
                 DEF_IO32(0x10002008, data = core.ndma.readDad(0)) // NDMA0DAD
                 DEF_IO32(0x1000200C, data = core.ndma.readTcnt(0)) // NDMA0TCNT
@@ -1261,6 +1370,13 @@ template <typename T> T Memory::ioRead(CpuId id, uint32_t address) {
                 DEF_IO32(0x10006018, data = core.sdMmcs[0].readResponse(3)) // SD0_RESPONSE3
                 DEF_IO32(0x1000601C, data = core.sdMmcs[0].readIrqStatus()) // SD0_IRQ_STATUS
                 DEF_IO32(0x10006020, data = core.sdMmcs[0].readIrqMask()) // SD0_IRQ_MASK
+                DEF_IO16(0x100060F6, data = core.sdMmcs[0].readMmcWriteProtect()) // eMMC write-protect input
+                DEF_IO32(0x100060F8, data = core.sdMmcs[0].readExtIrqStatus()) // eMMC detect input
+                DEF_IO32(0x100060FC, data = core.sdMmcs[0].readExtIrqMask()) // Extended IRQ mask
+                DEF_IO16(0x10006008, data = core.sdMmcs[0].readStopAction()) // SD0_StopAction
+                DEF_IO16(0x10006024, data = core.sdMmcs[0].readClockCtl()) // SD0_ClockCtl
+                DEF_IO16(0x10006028, data = core.sdMmcs[0].readOption()) // SD0_Option
+                DEF_IO16(0x100060E0, data = core.sdMmcs[0].readSoftReset()) // SD0_SoftReset
                 DEF_IO16(0x10006026, data = core.sdMmcs[0].readData16Blklen()) // SD0_DATA16_BLKLEN
                 DEF_IO32(0x1000602C, data = core.sdMmcs[0].readErrDetail()) // SD0_ERR_DETAIL
                 DEF_IO16(0x10006030, data = core.sdMmcs[0].readData16Fifo()) // SD0_DATA16_FIFO
@@ -1278,6 +1394,13 @@ template <typename T> T Memory::ioRead(CpuId id, uint32_t address) {
                 DEF_IO32(0x10007018, data = core.sdMmcs[1].readResponse(3)) // SD1_RESPONSE3
                 DEF_IO32(0x1000701C, data = core.sdMmcs[1].readIrqStatus()) // SD1_IRQ_STATUS
                 DEF_IO32(0x10007020, data = core.sdMmcs[1].readIrqMask()) // SD1_IRQ_MASK
+                DEF_IO16(0x100070F6, data = core.sdMmcs[1].readMmcWriteProtect())
+                DEF_IO32(0x100070F8, data = core.sdMmcs[1].readExtIrqStatus())
+                DEF_IO32(0x100070FC, data = core.sdMmcs[1].readExtIrqMask())
+                DEF_IO16(0x10007008, data = core.sdMmcs[1].readStopAction()) // SD1_StopAction
+                DEF_IO16(0x10007024, data = core.sdMmcs[1].readClockCtl()) // SD1_ClockCtl
+                DEF_IO16(0x10007028, data = core.sdMmcs[1].readOption()) // SD1_Option
+                DEF_IO16(0x100070E0, data = core.sdMmcs[1].readSoftReset()) // SD1_SoftReset
                 DEF_IO16(0x10007026, data = core.sdMmcs[1].readData16Blklen()) // SD1_DATA16_BLKLEN
                 DEF_IO32(0x1000702C, data = core.sdMmcs[1].readErrDetail()) // SD1_ERR_DETAIL
                 DEF_IO16(0x10007030, data = core.sdMmcs[1].readData16Fifo()) // SD1_DATA16_FIFO
@@ -1457,6 +1580,7 @@ template <typename T> T Memory::ioRead(CpuId id, uint32_t address) {
                 DEF_IO32(0x1000B8FC, data = core.rsa.readData(63)) // RSA_DATA63
                 DEF_IO32(0x1000C000, data = core.cdmas[XDMA].readCsr(8)) // XDMA_DSR
                 DEF_IO32(0x1000C004, data = core.cdmas[XDMA].readCpc(8)) // XDMA_DPC
+                DEF_IO32(0x1000CE00, data = core.cdmas[XDMA].readCr0()) // XDMA_CR0
                 DEF_IO32(0x1000C020, data = core.cdmas[XDMA].readInten()) // XDMA_INTEN
                 DEF_IO32(0x1000C024, data = core.cdmas[XDMA].readIntEventRis()) // XDMA_INT_EVENT_RIS
                 DEF_IO32(0x1000C028, data = core.cdmas[XDMA].readIntmis()) // XDMA_INTMIS
@@ -1469,7 +1593,7 @@ template <typename T> T Memory::ioRead(CpuId id, uint32_t address) {
                 DEF_IO32(0x1000C04C, data = core.cdmas[XDMA].readFtr(3)) // XDMA_FTR3
                 DEF_IO32(0x1000C100, data = core.cdmas[XDMA].readCsr(0)) // XDMA_CSR0
                 DEF_IO32(0x1000C104, data = core.cdmas[XDMA].readCpc(0)) // XDMA_CPC0
-                DEF_IO32(0x1000C108, data = core.cdmas[XDMA].readCsr(2)) // XDMA_CSR1
+                DEF_IO32(0x1000C108, data = core.cdmas[XDMA].readCsr(1)) // XDMA_CSR1
                 DEF_IO32(0x1000C10C, data = core.cdmas[XDMA].readCpc(1)) // XDMA_CPC1
                 DEF_IO32(0x1000C110, data = core.cdmas[XDMA].readCsr(2)) // XDMA_CSR2
                 DEF_IO32(0x1000C114, data = core.cdmas[XDMA].readCpc(2)) // XDMA_CPC2
@@ -1576,11 +1700,7 @@ template <typename T> T Memory::ioRead(CpuId id, uint32_t address) {
             }
         }
 
-        // Catch reads from unknown I/O registers
-        if (id == ARM9)
-            LOG_WARN("Unknown ARM9 I/O read: 0x%X\n", base);
-        else
-            LOG_WARN("Unknown ARM11 core %d I/O read: 0x%X\n", id, base);
+        core.unknownRegister("MMIO", accessCpu, accessAddress, sizeof(T), false);
         return value;
 
     next:

@@ -21,7 +21,7 @@
 
 void Y2r::reset() {
     // Reset relevant state for a system reboot
-    for (int i = 0; i < 3; i++) inputs[i] = {};
+    for (int i = 0; i < 4; i++) inputs[i] = {};
     output = {};
     y2rCnt = y2rWidth = y2rHeight = y2rAlpha = 0;
     y2rMultiplyY = y2rMultiplyVr = y2rMultiplyVg = y2rMultiplyUg = y2rMultiplyUb = 0;
@@ -29,27 +29,42 @@ void Y2r::reset() {
     scheduled = false;
 }
 
-void Y2r::outputPixel(uint32_t ofs, uint8_t y, uint8_t u, uint8_t v) {
-    // Swizzle the pixel buffer offset if enabled
-    if (y2rCnt & BIT(12)) {
-        uint32_t s = (ofs % y2rWidth), t = (ofs / y2rWidth);
-        ofs = (s & 0x1) | ((s << 1) & 0x4) | ((s << 2) & 0x10);
-        ofs |= ((t << 1) & 0x2) | ((t << 2) & 0x8) | ((t << 3) & 0x20);
-        ofs += (s & ~0x7) << 3;
+void Y2r::outputPixel(uint32_t ofs, unsigned lines, uint8_t y, uint8_t u, uint8_t v) {
+    // Rotation applies to each input strip, not the whole image.
+    unsigned width = inputWidth(), x = ofs % width, row = ofs / width;
+    switch ((y2rCnt >> 10) & 3) {
+        case 1: ofs = x * lines + lines - 1 - row; width = lines; break;
+        case 2: ofs = (lines - 1 - row) * width + width - 1 - x; break;
+        case 3: ofs = (width - 1 - x) * lines + row; width = lines; break;
     }
 
-    // Convert YUV to RGBA using the configured constants
-    uint8_t r = std::min(0xFF, std::max(0, (((y * y2rMultiplyY + v * y2rMultiplyVr) >> 3) + y2rOffsetR) >> 5));
-    uint8_t b = std::min(0xFF, std::max(0, (((y * y2rMultiplyY + u * y2rMultiplyUb) >> 3) + y2rOffsetB) >> 5));
-    uint8_t g = std::min(0xFF, std::max(0, (((y * y2rMultiplyY - v *
-        y2rMultiplyVg - u * y2rMultiplyUg) >> 3) + y2rOffsetG) >> 5));
-    lineBuf[ofs] = (r << 24) | (g << 16) | (b << 8) | y2rAlpha;
+    // Swizzle the pixel buffer offset if enabled
+    if (y2rCnt & BIT(12)) {
+        uint32_t s = (ofs % width), t = (ofs / width);
+        ofs = (s & 0x1) | ((s << 1) & 0x4) | ((s << 2) & 0x10);
+        ofs |= ((t << 1) & 0x2) | ((t << 2) & 0x8) | ((t << 3) & 0x20);
+        ofs += ((t / 8) * (width / 8) + s / 8) * 64;
+    }
 
-    // Push the buffer to the output FIFO in the selected format once 8 lines are done
-    if (ofs != y2rWidth * 8 - 1) return;
+    // Multipliers are 2.8 fixed point, offsets 11.5. Hardware adds 0.75
+    // before truncation (libctru's documented conversion formula).
+    // Clamping after division also handles negatives without signed shifts.
+    auto channel = [](int product, int offset) {
+        return uint32_t(std::min(255, std::max(0, (product + offset * 8 + 192) / 256)));
+    };
+    int luma = y * y2rMultiplyY;
+    uint32_t r = channel(luma + v * y2rMultiplyVr, y2rOffsetR);
+    uint32_t b = channel(luma + u * y2rMultiplyUb, y2rOffsetB);
+    uint32_t g = channel(luma - v * y2rMultiplyVg - u * y2rMultiplyUg, y2rOffsetG);
+    lineBuf[ofs] = (r << 24) | (g << 16) | (b << 8) | y2rAlpha;
+}
+
+void Y2r::outputBlock(unsigned pixels) {
+    // Publish only after all source pixels have been converted. The last source
+    // pixel need not be last in output order when rotating or swizzling.
     switch ((y2rCnt >> 8) & 0x3) {
     case 0x0: // RGBA8
-        for (int i = 0; i < y2rWidth * 8; i++) {
+        for (unsigned i = 0; i < pixels; i++) {
             output.push(lineBuf[i] >> 0);
             output.push(lineBuf[i] >> 8);
             output.push(lineBuf[i] >> 16);
@@ -57,14 +72,14 @@ void Y2r::outputPixel(uint32_t ofs, uint8_t y, uint8_t u, uint8_t v) {
         }
         return;
     case 0x1: // RGB8
-        for (int i = 0; i < y2rWidth * 8; i++) {
+        for (unsigned i = 0; i < pixels; i++) {
             output.push(lineBuf[i] >> 8);
             output.push(lineBuf[i] >> 16);
             output.push(lineBuf[i] >> 24);
         }
         return;
     case 0x2: // RGB5A1
-        for (int i = 0; i < y2rWidth * 8; i++) {
+        for (unsigned i = 0; i < pixels; i++) {
             uint32_t value = lineBuf[i];
             value = ((value >> 16) & 0xF800) | ((value >> 13) & 0x7C0) | ((value >> 10) & 0x3E) | ((value >> 7) & 0x1);
             output.push(value >> 0);
@@ -72,7 +87,7 @@ void Y2r::outputPixel(uint32_t ofs, uint8_t y, uint8_t u, uint8_t v) {
         }
         return;
     default: // RGB565
-        for (int i = 0; i < y2rWidth * 8; i++) {
+        for (unsigned i = 0; i < pixels; i++) {
             uint32_t value = lineBuf[i];
             value = ((value >> 16) & 0xF800) | ((value >> 13) & 0x7E0) | ((value >> 11) & 0x1F);
             output.push(value >> 0);
@@ -91,56 +106,51 @@ void Y2r::triggerFifo() {
 
 void Y2r::update() {
     // Convert YUV input to RGBA output until finished or more input is needed
-    bool conds[3] = {};
+    bool conds[4] = {};
     while (y2rCnt & BIT(31)) {
-        // Process data if there's enough for 8 lines based on input format
-        switch (y2rCnt & 0x7) {
-        case 0x0: // 8-bit 4:2:2
-            // Check if there are enough inputs for 8-bit 4:2:2 conversion
-            conds[0] = (inputs[0].size() < y2rWidth * 8);
-            conds[1] = (inputs[1].size() < y2rWidth * 4);
-            conds[2] = (inputs[2].size() < y2rWidth * 4);
-            if (conds[0] || conds[1] || conds[2]) goto finish;
-
-            // Process 8 lines of data using 8-bit 4:2:2 format
-            for (int i = 0; i < y2rWidth * 8; i++) {
-                int j = (i / 2);
-                outputPixel(i, inputs[0][i], inputs[1][j], inputs[2][j]);
-            }
-
-            // Pop used data from the input FIFOs
-            inputs[0].erase(inputs[0].begin(), inputs[0].begin() + y2rWidth * 8);
-            inputs[1].erase(inputs[1].begin(), inputs[1].begin() + y2rWidth * 4);
-            inputs[2].erase(inputs[2].begin(), inputs[2].begin() + y2rWidth * 4);
-            break;
-
-        case 0x1: // 8-bit 4:2:0
-            // Check if there are enough inputs for 8-bit 4:2:0 conversion
-            conds[0] = (inputs[0].size() < y2rWidth * 8);
-            conds[1] = (inputs[1].size() < y2rWidth * 2);
-            conds[2] = (inputs[2].size() < y2rWidth * 2);
-            if (conds[0] || conds[1] || conds[2]) goto finish;
-
-            // Process 8 lines of data using 8-bit 4:2:0 format
-            for (int i = 0; i < y2rWidth * 8; i++) {
-                int j = ((i / (y2rWidth * 2)) * y2rWidth + (i % y2rWidth)) / 2;
-                outputPixel(i, inputs[0][i], inputs[1][j], inputs[2][j]);
-            }
-
-            // Pop used data from the input FIFOs
-            inputs[0].erase(inputs[0].begin(), inputs[0].begin() + y2rWidth * 8);
-            inputs[1].erase(inputs[1].begin(), inputs[1].begin() + y2rWidth * 2);
-            inputs[2].erase(inputs[2].begin(), inputs[2].begin() + y2rWidth * 2);
-            break;
-
-        default:
-            // Catch unimplemented input formats
+        unsigned format = y2rCnt & 7;
+        if (format > 4 || outputLines >= y2rHeight ||
+            ((y2rCnt & BIT(12)) && (y2rHeight & 7))) {
+            // Invalid/undocumented geometry must not index outside the strip
+            // buffer or spin without consuming input. Width zero encodes 1024.
             y2rCnt &= ~BIT(31);
             goto finish;
         }
+        unsigned lines = std::min(8U, unsigned(y2rHeight - outputLines));
+        unsigned width = inputWidth(), pixels = width * lines;
+        unsigned sampleBytes = format == 2 || format == 3 ? 2 : 1;
+        bool subsampled = format == 1 || format == 3, packed = format == 4;
+        unsigned chroma = (subsampled ? (lines + 1) / 2 : lines) * (width / 2);
+        unsigned consumed[4] = {pixels * sampleBytes, chroma * sampleBytes, chroma * sampleBytes, 0};
+        std::fill(conds, conds + 4, false);
+        if (packed) {
+            std::fill(consumed, consumed + 4, 0);
+            consumed[3] = pixels * 2;
+            // GBATEK's camera measurements require one scanline of lookahead
+            // before a non-final eight-line strip can be received.
+            unsigned lookahead = outputLines + lines < y2rHeight ? width * 2 : 0;
+            conds[3] = inputs[3].size() < consumed[3] + lookahead;
+        } else {
+            for (unsigned i = 0; i < 3; ++i) conds[i] = inputs[i].size() < consumed[i];
+        }
+        if (conds[0] || conds[1] || conds[2] || conds[3]) goto finish;
+
+        for (unsigned i = 0; i < pixels; ++i) {
+            unsigned j = subsampled ? ((i / width) / 2) * (width / 2) + (i % width) / 2 : i / 2;
+            if (packed) {
+                unsigned pair = (i / 2) * 4;
+                outputPixel(i, lines, inputs[3][i * 2], inputs[3][pair + 1], inputs[3][pair + 3]);
+            } else {
+                outputPixel(i, lines, inputs[0][i * sampleBytes],
+                    inputs[1][j * sampleBytes], inputs[2][j * sampleBytes]);
+            }
+        }
+        outputBlock(pixels);
+        for (unsigned i = 0; i < 4; ++i)
+            inputs[i].erase(inputs[i].begin(), inputs[i].begin() + consumed[i]);
 
         // Count the processed lines and finish converting if at the end
-        outputLines += 8;
+        outputLines += lines;
         if (outputLines < y2rHeight) continue;
         y2rCnt &= ~BIT(31);
         LOG_INFO("Y2R conversion reached end of data\n");
@@ -149,31 +159,25 @@ void Y2r::update() {
 
 finish:
     // Update input FIFO IRQ/DRQ states if enabled
-    for (int i = 0; i < 3; i++) {
-        if ((y2rCnt & BIT(31)) && conds[i]) {
+    for (int i = 0; i < 4; i++) {
+        bool requested = (y2rCnt & BIT(31)) && conds[i];
+        if (requested)
             y2rCnt |= BIT(24 + i);
-            if (y2rCnt & BIT(22)) {
-                core.cdmas[CDMA0].setDrq((id ? 0x12 : 0x6) + i);
-                core.cdmas[CDMA1].setDrq((id ? 0x12 : 0x6) + i);
-            }
-        }
-        else {
-            core.cdmas[CDMA0].clearDrq((id ? 0x12 : 0x6) + i);
-            core.cdmas[CDMA1].clearDrq((id ? 0x12 : 0x6) + i);
+        for (int dma = id ? CDMA1 : CDMA0; dma <= CDMA1; ++dma) {
+            if (requested && (y2rCnt & BIT(22)))
+                core.cdmas[dma].setDrq((id ? 0x12 : 0x6) + i);
+            else
+                core.cdmas[dma].clearDrq((id ? 0x12 : 0x6) + i);
         }
     }
 
     // Update output FIFO IRQ/DRQ states if enabled
     if (!output.empty()) {
         y2rCnt |= BIT(28);
-        if (y2rCnt & BIT(23)) {
-            core.cdmas[CDMA0].setDrq(id ? 0x16 : 0xA);
-            core.cdmas[CDMA1].setDrq(id ? 0x16 : 0xA);
-        }
     }
-    else {
-        core.cdmas[CDMA0].clearDrq(id ? 0x16 : 0xA);
-        core.cdmas[CDMA1].clearDrq(id ? 0x16 : 0xA);
+    for (int dma = id ? CDMA1 : CDMA0; dma <= CDMA1; ++dma) {
+        if (!output.empty() && (y2rCnt & BIT(23))) core.cdmas[dma].setDrq(id ? 0x16 : 0xA);
+        else core.cdmas[dma].clearDrq(id ? 0x16 : 0xA);
     }
 
     // Trigger an ARM11 general interrupt if enabled and any condition was set
@@ -191,7 +195,7 @@ uint32_t Y2r::readOutputRgba() {
     // TODO: figure out FIFO size/limits
     uint32_t value = 0;
     for (int i = 0; i < 32 && !output.empty(); i += 8)
-        value |= output.front() << i, output.pop();
+        value |= uint32_t(output.front()) << i, output.pop();
     triggerFifo();
     return value;
 }
@@ -202,18 +206,19 @@ void Y2r::writeCnt(uint32_t mask, uint32_t value) {
     uint32_t mask2 = (mask & 0xE0C31F07), old = y2rCnt;
     y2rCnt = (y2rCnt & ~mask2) | (value & mask2);
 
-    // Acknowledge IRQ bits if set and reset the FIFO if newly started
+    // Acknowledge latched conditions; a rising start resets the line counter.
     y2rCnt &= ~((value &= mask) & 0x1F000000);
+    triggerFifo(); // Enable/stop and DMA gate changes also update request lines.
     if (!(~old & value & BIT(31))) return;
     outputLines = 0;
     triggerFifo();
 
     // Log the conversion and check for any missing features used
     LOG_INFO("Starting Y2R conversion with input format 0x%X, output format 0x%X, width %d, and height %d\n",
-        y2rCnt & 0x7, (y2rCnt >> 8) & 0x3, y2rWidth, y2rHeight);
-    if ((y2rCnt & 0x7) >= 2)
+        y2rCnt & 0x7, (y2rCnt >> 8) & 0x3, inputWidth(), y2rHeight);
+    if ((y2rCnt & 0x7) >= 5)
         LOG_CRIT("Y2R conversion using unimplemented input format: 0x%X\n", y2rCnt & 0x7);
-    if (uint32_t bits = y2rCnt & 0x30C00)
+    if (uint32_t bits = y2rCnt & 0x30000)
         LOG_WARN("Y2R conversion using unhandled control bits: 0x%X\n", bits);
 }
 
@@ -315,5 +320,12 @@ void Y2r::writeInputV(uint32_t mask, uint32_t value) {
     if (id && !core.n3dsMode) return; // N3DS-exclusive
     for (int i = 0; i < 32; i += 8)
         if (mask & BIT(i)) inputs[2].push_back(value >> i);
+    triggerFifo();
+}
+
+void Y2r::writeInputYuyv(uint32_t mask, uint32_t value) {
+    if (id && !core.n3dsMode) return;
+    for (int i = 0; i < 32; i += 8)
+        if (mask & BIT(i)) inputs[3].push_back(value >> i);
     triggerFifo();
 }

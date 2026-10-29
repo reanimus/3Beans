@@ -20,14 +20,27 @@
 #pragma once
 
 #include <cstdint>
+#include <exception>
+#include <map>
+#include <vector>
 #include "../defines.h"
 
 class Core;
+
+struct ArmMemoryFault: std::exception {
+    uint32_t address, status;
+    bool write;
+    ArmMemoryFault(uint32_t address, uint32_t status, bool write = false):
+        address(address), status(status), write(write) {}
+    const char* what() const noexcept override { return "ARM virtual address translation failed"; }
+};
 
 struct MmuMap {
     uint8_t *read, *write;
     uint32_t *memTag;
     uint32_t addr, tag;
+    uint32_t descriptor, attributes;
+    uint8_t asid;
 };
 
 struct TcmMap {
@@ -37,28 +50,73 @@ struct TcmMap {
 
 class Cp15 {
 public:
+    struct CacheIssue {
+        const char *kind, *engine;
+        CpuId cpu, owner;
+        uint32_t address, pc;
+        unsigned width;
+        uint64_t cycle;
+    };
+    bool cacheDiagnostics = false;
+    std::vector<CacheIssue> takeCacheIssues();
+    void diagnoseDeviceAccess(const char *engine, CpuId bus, uint32_t address, unsigned width, bool write);
     uint32_t exceptAddrs[MAX_CPUS] = {};
 
     Cp15(Core &core): core(core) {}
     void reset();
+    bool coprocessorAllowed(CpuId id, unsigned number, bool user) const;
+    bool smpEnabled(CpuId id) const { return id != ARM9 && (auxiliaryRegs[id] & BIT(5)); }
+    uint8_t *getReadPtr(CpuId id, uint32_t address, bool instruction = true, unsigned width = 1);
 
-    uint8_t *getReadPtr(CpuId id, uint32_t address);
     void mmuInvalidate(CpuId id);
+    void recordFault(CpuId id, uint32_t address, uint32_t status, bool instruction, bool write = false);
+    uint32_t exclusiveAddress(CpuId id, uint32_t address, bool write, ExclusivePolicy *policy = nullptr);
+    void checkDoubleAlignment(CpuId id, uint32_t address, bool write);
+    void checkNaturalAlignment(CpuId id, uint32_t address, unsigned size, bool write);
+    void prefetchData(CpuId id, uint32_t address);
     void updateMap9(uint32_t start, uint32_t end);
 
-    template <typename T> T read(CpuId id, uint32_t address);
-    template <typename T> void write(CpuId id, uint32_t address, T value);
+    template <typename T> T readCode(CpuId id, uint32_t address);
+    template <typename T> T read(CpuId id, uint32_t address, bool forceUser = false);
+    template <typename T> void write(CpuId id, uint32_t address, T value, bool forceUser = false);
 
     uint32_t readReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp);
     void writeReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp, uint32_t value);
 
 private:
+    friend class Core;
     friend class ScriptSession;
-    template <typename T> T readImpl(CpuId id, uint32_t address);
-    template <typename T> void writeImpl(CpuId id, uint32_t address, T value);
+    void setCacheDiagnostics(bool enabled); // Core drains GPU work before changing this state.
+    template <typename T> T readImpl(CpuId id, uint32_t address, bool forceUser, bool instruction = false);
+    template <typename T> void writeImpl(CpuId id, uint32_t address, T value, bool forceUser);
     Core &core;
 
+    struct CacheLine {
+        uint8_t valid = 0, dirty = 0, stale = 0, coherent = 0;
+        uint32_t physical = 0;
+    };
+    std::map<uintptr_t, CacheLine> cacheLines;
+    std::vector<CacheIssue> cacheIssues;
+    bool cacheOverflow = false;
+    unsigned cachePolicy(CpuId id, uint32_t address, const MmuMap *mapping);
+    unsigned cachePolicy11(CpuId id, uint32_t attributes) const;
+    uint32_t memoryAttributes(CpuId id, const MmuMap &mapping) const;
+    uint32_t defaultMemoryAttributes(CpuId id) const;
+    void checkDataAlignment(CpuId id, uint32_t address, unsigned size, bool write);
+    bool dataBusFault(CpuId id, uint32_t address, uint32_t status, uint32_t attributes, bool write);
+    void diagnoseCpuAccess(CpuId id, uint32_t address, unsigned width, bool write);
+    void diagnoseAccess(const char *engine, CpuId id, uint32_t physical, uint8_t *data,
+                        unsigned width, bool write, unsigned policy);
+    void cacheIssue(const char *kind, const char *engine, CpuId id, CpuId owner, uint32_t address, unsigned width);
+    bool cacheMaintenance(CpuId id, unsigned cm, unsigned cp, uint32_t value);
+
     MmuMap mmuMaps[MAX_CPUS - 1][0x100000] = {};
+    struct LockedTranslation {
+        MmuMap mapping = {};
+        uint32_t virtualBase = 0, physicalBase = 0, mask = 0;
+    };
+    LockedTranslation lockedTranslations[4][8];
+    uint32_t lockdownRegs[4] = {};
     TcmMap tcmMap[0x100000] = {};
 
     uint32_t mmuTags[MAX_CPUS - 1] = { 1, 1, 1, 1 };
@@ -71,24 +129,46 @@ private:
     uint32_t dtcmAddr = 0, dtcmSize = 0;
     uint32_t itcmSize = 0;
 
+    uint32_t mpuRegions[8] = {};
+    uint32_t mpuPermissions[2] = {}; // Data/instruction, expanded four-bit fields
+    uint8_t mpuCacheable[2] = {};
+    uint8_t mpuBufferable = 0;
+    void checkMpu9(uint32_t address, bool write, bool instruction, bool forceUser);
+
     uint32_t ctrlRegs[MAX_CPUS] = { 0x54078, 0x54078, 0x54078, 0x54078, 0x78 };
+    uint32_t primaryRemap[4] = {0x98AA4, 0x98AA4, 0x98AA4, 0x98AA4};
+    uint32_t normalRemap[4] = {0x44E048E0, 0x44E048E0, 0x44E048E0, 0x44E048E0};
+    uint32_t dataCacheLockdown[4] = {}; // Four way-lock bits; upper bits read as ones.
+    uint32_t auxiliaryRegs[4] = {0xF, 0xF, 0xF, 0xF};
+    uint32_t coprocessorAccess[MAX_CPUS - 1] = {};
+    uint32_t domainRegs[MAX_CPUS - 1] = {};
+    uint32_t contextIdRegs[MAX_CPUS - 1] = {};
+    uint32_t fcseRegs[MAX_CPUS - 1] = {};
     uint32_t tlbBase0Regs[MAX_CPUS - 1] = {};
     uint32_t tlbBase1Regs[MAX_CPUS - 1] = {};
     uint32_t tlbCtrlRegs[MAX_CPUS - 1] = {};
     uint32_t physAddrRegs[MAX_CPUS - 1] = {};
+    uint32_t dataFaultRegs[MAX_CPUS - 1] = {};
+    uint32_t instructionFaultRegs[MAX_CPUS - 1] = {};
+    uint32_t faultAddressRegs[MAX_CPUS - 1] = {};
+    uint32_t watchFaultAddressRegs[MAX_CPUS - 1] = {};
     uint32_t threadIdRegs[MAX_CPUS - 1][3] = {};
     uint32_t dtcmReg = 0;
     uint32_t itcmReg = 0;
 
-    uint32_t mmuTranslate(CpuId id, uint32_t address);
+    uint32_t modifiedAddress(CpuId id, uint32_t address) const;
+    uint32_t mmuTranslate(CpuId id, uint32_t address, MmuMap *mapping = nullptr);
+    void checkAccess(CpuId id, uint32_t address, const MmuMap &map, bool write, bool instruction, bool user);
     void updateEntry(CpuId id, uint32_t address);
+    void invalidateAsid(CpuId id, uint8_t asid);
+    void invalidateMva(CpuId id, uint32_t value, bool allAsids);
 
     void writeCtrl11(CpuId id, uint32_t value);
     void writeCtrl9(CpuId id, uint32_t value);
     void writeTlbBase0(CpuId id, uint32_t value);
     void writeTlbBase1(CpuId id, uint32_t value);
     void writeTlbCtrl(CpuId id, uint32_t value);
-    void writeAddrTrans(CpuId id, uint32_t value);
+    void writeAddrTrans(CpuId id, uint32_t value, uint8_t access);
     void writeThreadId(CpuId id, int i, uint32_t value);
     void writeWfi(CpuId id, uint32_t value);
     void writeDtcm(CpuId id, uint32_t value);

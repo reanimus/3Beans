@@ -29,7 +29,13 @@ assert(emu:readRegister('pc') == 0x1FF80000)
 assert(a9:readRegister('cpsr') == 0xD3)
 assert(a9:readRegister('r0') == 2)
 assert(a9:readRegister('r2') == 0xBEEF)
+assert(a9:readRegister('sp') == 0x08000000 and a9:readRegister('lr') == 0)
+for r = 3, 12 do assert(a9:readRegister('r' .. r) == 0) end
+local entry11 = emu:getCPU('ARM11A')
+assert(entry11:readRegister('cpsr') == 0x1D3)
+for r = 0, 14 do assert(entry11:readRegister('r' .. r) == 0) end
 local argv = a9:readRegister('r1')
+assert(argv == 0x01FF8000)
 assert(a9:readRange(a9:read32(argv), 16) == 'sdmc:/boot.firm\0')
 local fb = a9:read32(argv + 4)
 assert(a9:read32(fb) == 0x18300000 and a9:read32(fb + 20) == 0x18446500)
@@ -76,7 +82,7 @@ for _, bad in ipairs({'short', 'hash', 'magic', 'offset', 'size', 'alignment', '
     'reserved', 'copy', 'entry', 'noarm9', 'private', 'misaligned-entry', 'overlap-file',
     'overlap-ram', 'framebuffers'}) do
     local ok, message = pcall(function() emu:loadFirm(TESTDIR .. '/' .. bad .. '.firm') end)
-    assert(not ok and message:find('Invalid homebrew FIRM'), bad .. ': ' .. tostring(message))
+    assert(not ok and tostring(message):find('Invalid homebrew FIRM'), bad .. ': ' .. tostring(message))
     assert(emu:currentFrame() == frames)
     assert(normalized(emu:getPaths().effective.firm) == selected)
     assert(normalized(emu:getPaths().mounted.firm) == selected)

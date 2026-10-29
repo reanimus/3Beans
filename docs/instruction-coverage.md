@@ -30,12 +30,14 @@ Evidence is distinguished as follows:
 An implemented decoder entry is not proof that all operands, flags, privilege
 checks, timing, or exceptional cases are correct.
 
-## Missing ARM11 integer instructions
+## ARM11 integer instructions identified by the original audit
 
-The following valid ARMv6 instruction encodings reach the emulator's unhandled
-ARM instruction path. They are ARM11 requirements, not ARM9 requirements.
+The original audit found the following ARMv6 instructions missing. As of
+2026-10-21, **all 41 listed integer instructions are implemented**: 20 packed
+arithmetic instructions and 21 multiply/absolute-difference instructions.
+These are ARM11 requirements, not ARM9 requirements.
 
-| Category | Missing instructions |
+| Category | Originally missing instructions (now implemented) |
 | --- | --- |
 | Signed packed arithmetic | `SASX`, `SSAX` |
 | Signed packed saturating arithmetic | `QADD8`, `QADD16`, `QASX`, `QSAX` |
@@ -53,16 +55,56 @@ This lists **20 packed-arithmetic instructions and 21 multiply/absolute-differen
 instructions**, counting the named exchange and rounding variants separately.
 These are ARMv6 media/DSP operations on general-purpose registers, not NEON.
 
+The packed-arithmetic regression tests use expected results generated from the
+independent `3ds-instruction-test/source/insn_int.c` reference models, including
+saturation boundaries, halving borrows, GE polarity, and Q preservation. Tests
+exercise all four ARM11 cores, aliased destinations, failed conditions, and
+ARM9 undefined exceptions for these newly decoded instructions. This is emulator
+validation against reference models, not a new physical-hardware test.
+
+The multiply tests compare against independently generated reference-model
+digests for 228 operand/accumulator combinations under three flag presets.
+They include final-sum Q behavior for SMLAD, unsigned UMAAL addends, signed
+high-product rounding, and 64-bit wraparound, across every ARM11 core. Single
+register destinations alias each source and the accumulator; long destination
+registers are tested in both orders. Failed conditions preserve state, and ARM9
+rejects these encodings even with diagnostic trapping disabled. Instruction
+cycle costs remain approximate, as with existing multiply instructions.
+
 Source: [ARM/Thumb lookup tables](../src/core/arm/arm_interp_lookup.cpp) and
 [integer implementations](../src/core/arm/arm_interp_alu.cpp).
 
-## Missing ARM11 control instructions
+### Slint text-layout regression
+
+The reported ARM-state text clipping was caused by missing `QADD16` support.
+The saved D116 ARM image (`895e6eb0…019de`) reproduces both right-aligned
+`"2 B"` becoming `"2"` and a help sentence being cut instead of wrapping on
+the original `f7de024` executable. The current interpreter renders both fully.
+Disassembly places five `QADD16` sites in Slint's text-width/line-fragment path.
+Emulating only these sites through diagnostic breakpoints on the original
+emulator produces pixel-identical results to the current interpreter. Skipping
+the same sites on the current interpreter produces pixel-identical results to
+the original. The FIRM bytes and ARM instruction state are unchanged.
+
+The existing packed-arithmetic implementation supplies the fix. A reduced
+caller regression now exercises the three dependent saturating additions used
+for glyph widths and pending whitespace, including empty fragments, signed
+advances, two-stage saturation, aliased instruction operands and preservation
+of comparison/Q/GE flags. Its independently specified metrics run on all four
+ARM11 cores. The hand-written assembly in
+[slint_width.s](../tests/fixtures/slint_width.s) documents the embedded probe;
+the test suite does not require a cross-assembler or the Slint runtime.
+These application replays and synthetic tests are not new physical-console
+measurements. Full image hashes, commands, screenshots and control runs are
+recorded in [the work ledger](shortcomings-work.md).
+
+## ARM11 control instructions identified by the original audit
 
 | Instruction | Current gap | Qualification |
 | --- | --- | --- |
-| `SETEND` | Unhandled in ARM and Thumb state | Implementing the instruction also requires honoring the selected data endianness. |
-| Thumb `CPSIE` / `CPSID` | Unhandled Thumb encodings | ARM-state `CPS` is implemented. Tests must account for privilege restrictions. |
-| `BXJ` | Unhandled ARM encoding | 3DS-specific documentation reports that it behaves like `BX`, without entering Jazelle execution. |
+| `SETEND` | ARM and Thumb forms implemented | ARM11 BE-8 data accesses, VFP double word order, SCTLR.EE exception entry and descriptor walks are implemented. Instruction fetch remains little-endian. ARM9 rejects SETEND even with skipping enabled. |
+| Thumb `CPSIE` / `CPSID` | Implemented 2026-10-21 | ARM and Thumb CPS now preserve all state in User mode; privileged A/I/F mask changes are tested. |
+| `BXJ` | BX fallback implemented 2026-10-21 | Tested for ARM/Thumb targets, failed conditions, and ARM9 undefined exception. Jazelle execution is not supported on the 3DS. |
 
 **Correction to the initial audit:** listing `BXJ` as missing does not establish
 that 3Beans needs a Java-bytecode execution engine. The
@@ -75,7 +117,7 @@ Sources: [unconditional ARM decoding](../src/core/arm/arm_interp.cpp),
 [Thumb lookup table](../src/core/arm/arm_interp_lookup.cpp), and
 [implemented control operations](../src/core/arm/arm_interp_control.cpp).
 
-## Missing VFP register transfers
+## VFP register transfers identified by the original audit
 
 | Instruction | Operation |
 | --- | --- |
@@ -85,9 +127,14 @@ Sources: [unconditional ARM decoding](../src/core/arm/arm_interp.cpp),
 | `FMRDH` | Upper half of a VFP double-precision register to an ARM register |
 
 The ARM11 MPCore manual explicitly documents these operations in section 17.3.
-The emulator's `readSingleD` and `writeSingleD` decoders currently reject all
-encodings. This is **documented VFP11 support with a source-confirmed emulator gap;
-console-specific hardware verification remains pending**.
+Implemented 2026-10-21 in `readSingleD` and `writeSingleD`. Guest-instruction
+regressions exercise all 16 double registers on all four ARM11 cores, paired
+writes and reads, independent FMRRD readback, failed conditions, disabled-VFP
+exceptions, and invalid N-bit exceptions. Operand pairs follow the external
+`3ds-instruction-test/source/insn_vfp.c` tests. The intermediate value between
+FMDLR and FMDHR is not asserted as an architectural guarantee. Full VFP exception
+and privilege behavior remains incomplete; these tests do not establish VFP
+conformance or replace hardware testing.
 
 Source: [VFP decoder and implementation](../src/core/arm/vfp11_interp.cpp).
 
@@ -98,42 +145,108 @@ not generally detect them.
 
 | Area | Observed limitation |
 | --- | --- |
-| `LDRT`, `STRT`, `LDRBT`, `STRBT` | Share ordinary load/store handlers; special unprivileged-access semantics are missing. |
-| VFP comparisons | Exception-raising variants share ordinary comparison implementations. |
-| VFP float-to-integer conversions | Rounding variants share implementations using host casts; the required rounding distinctions are not modeled. |
-| VFP environment | Floating-point exceptions and several FPSCR modes are incomplete. `FPINST` / `FPINST2` register accesses are missing. |
-| CP15 | Many register operations are absent or stubbed. MPU enforcement and MMU permission/translation fault exceptions are missing. |
-| Cache and barrier operations | Several are explicit no-ops. Targeted TLB invalidations invalidate the whole emulated mapping cache. |
-| Exclusive accesses | `LDREX*` / `STREX*` exist but use a simplified exclusive-monitor model. |
-| Hints | `PLD` and `YIELD` are no-ops; this alone is not evidence of an architectural correctness bug. |
+| `LDRT`, `STRT`, `LDRBT`, `STRBT` | ARM9/ARM11 accesses now force User permissions without changing CPU mode. |
+| Doubleword register pairs | LDRD/STRD select architectural registers across bank boundaries, retain stable addresses with overlapping bases, and follow captured CPU-specific writeback and r14/PC behavior. ARM11 doubleword exclusives also use bank-aware pairs and reject odd pairs. |
+| Scalar data alignment | ARM11 U=1,A=0 permits unaligned halfword/word accesses only to Normal memory. Device and Strongly Ordered mappings fault before byte splitting, including across 1 KiB/4 KiB boundaries. TEX remapping and the MMU-off Strongly Ordered default are honored. Legacy U=0 layout and PC-load corner cases remain open. |
+| `SRS` / `RFE` | SRS without an SPSR and RFE in User mode trap. Completed RFE reads both words before restoring state, forces M[4] to one and applies writeback to the source bank. Defined modes, byte order, first/second-word faults and base restoration are regression-tested; general reserved-mode and pipeline behavior remains open. |
+| VFP comparisons | Single/double normal/E/zero forms classify raw NaNs and subnormals, honor DN/FZ, set IOC/IDC, and capture scalar exceptional state for later triggering. IOE and IDE paths are modeled. Pipeline/pretrigger timing and mixed exceptional-input priority need further validation. |
+| VFP IXE trapping | All single/double CDP operations take a precise undefined exception with EX set when IXE is enabled, preserving instruction context and operands. Transfers do not trap solely because of IXE. |
+| VFP integer-to-float conversions | Signed/unsigned single/double conversions honor FPSCR rounding and IXC, with precise IXE support-code exceptions; regression coverage includes extrema, ties and register aliasing. |
+| VFP float-to-integer conversions | Single/double signed/unsigned forms use bit-based rounding, saturation and cumulative flags; Z variants force truncation. Input exceptions and IOE thresholds are modeled, with broader hardware-vector replay still pending. |
+| VFP multiply | Single/double `FMUL`/`FNMUL` use exact integer products and FPSCR rounding, DN/FZ and cumulative flags. Input/invalid/pessimistic overflow/underflow bounces and vector iteration context are modeled. Archived VFP11 results select positive default NaNs and positive flushed tiny FNMUL results; exact zeros still negate. Pipeline/pretrigger timing and other mixed exceptional-input priorities remain open. |
+| VFP add/subtract | Single/double `FADD`/`FSUB` use integer alignment, cancellation and FPSCR rounding, DN/FZ and sticky flags. Signed zeros, invalid infinity operations, input exceptions, pessimistic overflow/underflow and exceptional vector iteration context are modeled. Console-observed zero operands suppress underflow ranges while retaining OFE checks. Pipeline/pretrigger behavior and other mixed exceptional-input priorities remain open. |
+| VFP divide | Single/double `FDIV` use integer quotient/remainder generation and explicit FPSCR rounding, DN/FZ and cumulative flags. Divide-by-zero, invalid zero/infinity operations, input exceptions, pessimistic exponent bounces and exceptional vector iteration context are modeled. Pipeline/pretrigger behavior and mixed exceptional-input priority remain open. |
+| VFP square root | Single/double `FSQRT` use integer bit-pair root generation and explicit FPSCR rounding, DN/FZ and sticky flags. Signed zero, negative invalid inputs, NaNs, input subnormal exceptions and unary vector fault context are modeled. Pipeline/pretrigger timing and hardware confirmation of contested input-exception priorities remain open. |
+| VFP mixed double vectors | Add/subtract/divide and multiply select scalar D0-D3 using the decoded double-register index. Regressions cover wrapping, in-place operands and exceptional iterations. |
+| VFP multiply-accumulate | Single/double `FMAC`/`FNMAC`/`FMSC`/`FNMSC` use separate integer-based product and sum rounding stages, with optional bitwise negations between them. DN/FZ, cumulative flags, either-stage input/invalid/exponent bounces and vector fault context are modeled. Preliminary MAC exponent detection and possible product overflow opposite an infinity are covered; mixed exceptional-input priority and pipeline/pretrigger behavior remain open. |
+| VFP input priority and intermediate results | Archived paired console results take INV for a NaN input with DN clear, including SNaN with IOE, leaving FPSCR unchanged. MAC checks all original inputs before either stage, flushes its accumulator before optional negation, and handles a generated NaN without treating it as a new instruction input. Other mixed exceptional inputs and multi-detector priorities remain open. |
+| VFP environment | Floating-point exceptions and several FPSCR modes are incomplete. `FPINST` / `FPINST2` context read/write and privilege checks are implemented, as is triggering undefined on an ordinary VFP access with restored FPEXC.EX. Comparison exception capture and MVFR0/MVFR1 reads are implemented; FPSID writes serialize without changing the ID. Other arithmetic exception detection/capture and pipeline/pretrigger timing remain incomplete. |
+| CP15 | Many register operations are absent or stubbed. ARM11 translation, access-bit, domain/AP/APX/XN and alignment faults, plus ARM9 MPU checks, are implemented. Physical CPU accesses outside documented bus windows and to known failing slaves raise external aborts, including table-walk failures. ARM11 data bus failures use memory-type precision, pending CPSR.A masking, DSB draining, and console-observed FAR/WFAR preservation. Undocumented physical aliases, fine I/O slave decoding and actual transaction timing remain incomplete. |
+| Cache and barrier operations | Flat-memory execution with optional CPU and device coherence diagnostics (DMA, GPU, DSP and CSND): whole-cache/MVA clean and invalidate update shadow data-cache state exposed through Lua. Cache contents, set/way placement and ordering remain unmodelled. ARM11 reserved c7 encodings raise undefined exceptions according to the hardware census. Unified TLB maintenance supports full, MVA/ASID, ASID-only and MVA/all-ASID invalidation. |
+| Exclusive accesses | Physical-address reservations cover the loaded byte range, allowing covered smaller stores. Same-CPU stores preserve the local monitor. Non-Shared tags are local; coherent Shared tags are invalidated by participating ARM11 stores anywhere in their aligned 32-byte line, using MMU/cache policy, SMP and SCU qualification. Nonfaulting `STREX*` consumes the reservation without reading memory. Explicit D-cache invalidation clears local tags by cache line or whole cache. Natural alignment is enforced when SCTLR A or U is set. Cache eviction and exact ARM9/device/noncoherent external-monitor behavior remain incomplete. |
+| Hints | `PLD` observes the null-access latch for enabled inner-WB mappings without raising an abort; it does not fill real cache contents. `YIELD` is a no-op. |
+| Fault-register capture | Synchronous ARM11 data MMU/alignment and descriptor-walk faults update WFAR with the instruction's PC-read value; imprecise external aborts preserve it. BKPT sets ARM11 IFSR to debug-event status 2 and saves instruction + 4 as LR on both CPUs and instruction states. Hardware watchpoint exceptions remain unimplemented. |
 
 Sources: [transfer instructions](../src/core/arm/arm_interp_transfer.cpp),
-[lookup-table T-variant TODO](../src/core/arm/arm_interp_lookup.cpp),
+[instruction lookup table](../src/core/arm/arm_interp_lookup.cpp),
 [VFP implementation](../src/core/arm/vfp11_interp.cpp), and
 [CP15 implementation](../src/core/arm/cp15.cpp).
 
 For ARM9, this pass did not identify a comparable missing group of ordinary
 ARMv5TE integer/Thumb mnemonics. That is not a completeness claim: substantial
-system-behavior gaps remain, particularly MPU protection, aborts, and CP15
-functionality. MPU/MMU fault implementation is deferred to a separate pass.
+system-behavior gaps remain, particularly undocumented physical aliases, fine
+I/O slave decoding and CP15 functionality. ARM9 MPU regions now enforce separate
+instruction/data permissions,
+with higher-numbered regions taking priority. The broader memory-fault work remains
+unfinished.
+
+ARM11 strict data alignment (SCTLR A) now raises data aborts before translation
+or partial writes. LDRD/STRD additionally check eight-byte alignment with U=0,A=1
+and four-byte alignment with U=1. ARM946E-S reserves the A bit. ARM11 A=0
+alignment rules for other special access classes and legacy U=0 data layout
+remain incomplete; this is not full alignment conformance.
 
 ## Current diagnostic behavior
 
 Explicit ARM/Thumb `UDF` instructions always raise the undefined-instruction
-exception. Other unhandled instructions normally log a diagnostic and continue.
-The process-only option below enables undefined-instruction exceptions for
-unhandled decodes on the selected CPU types:
+exception. Odd-register `LDRD`/`STRD` pairs and Thumb `BLX` suffixes with bit 0
+set always raise Undefined on both CPU families, independently of diagnostic
+skipping. ARM9 also rejects the reserved `P=0,W=1` miscellaneous-transfer
+addressing forms; the ARM11 retains ordinary post-indexed access for them,
+matching the corrected paired field census and twin captures. Undefined is
+checked before address generation or data faults, after ARM conditions.
+Recognized ARMv6 extend/reverse, packing/selection, saturation,
+parallel arithmetic and exclusive-access instructions, plus CPS/SRS/RFE/CLREX/
+SETEND, also always raise undefined on ARM9, including their Thumb forms.
+Failed ARM conditions still skip those instructions. Absent coprocessors
+CP0–CP9/CP12/CP13 always trap on both CPU types; ARM9 also rejects CP10/CP11
+(VFP). ARM11 rejects unconditional VFP forms and reserved VFPv2 decoder slots,
+including unknown or read-only system-register writes and reserved memory
+addressing forms. Reserved arithmetic slots preserve FPEXC/FPINST context even
+with IXE set. Both CPU types reject CP14/CP15 MRRC, CP15 CDP/LDC/STC/MCRR
+and every unconditional CP15 form;
+ARM9 additionally rejects every User-mode CP15 MRC/MCR and every CP14 form.
+Failed ARM conditions still skip these instructions. CP14 is real internal
+debug hardware. ARM11 conditional CP14 MRC reads now match the complete hardware
+read census in the modeled debug-disabled state: reserved fields and inaccessible
+User-mode registers always trap. The 135 accepted privileged and four accepted
+User encodings now return the captured IDs, per-core debug/Jazelle state,
+empty rDTR data or zero-valued trace-bank reads.
+Both CPU types also reject CP14 CDP/MCRR and every unconditional CP14 form.
+ARM11 implements DTR LDC/STC at CRd=c5 in all seven valid addressing modes;
+both N values transfer one word. P/U/W=000 and other targets trap before memory
+access. Alignment/translation/permission aborts preserve the base and channel.
+DSCR permits privileged writes to bits 15, 12 and 5:2; its User DCC disable bit
+gates reads, writes and memory transfers. wDTR writes overwrite a full channel,
+set DSCR[29], and lower that core's COMMTX line (SPI 33+2n). No external debugger
+fills rDTR or consumes wDTR. Jazelle OS Control is privileged and its CD bit
+gates User ID reads and configuration writes. Main Configuration models JE;
+the observed c3 configuration register supports captured writes and readback.
+User JIDR writes complete and are ignored, following the measured silicon
+deviation from DDI0100I. JE=0 BXJ uses BX; JE=1 execution remains diagnostic.
+Unexecuted conditional write banks and Monitor debug-register operations retain
+diagnostic handling. [Hardware test requests](hardware-test-requests.md)
+records the completed D106–D108 captures and optional follow-up spaces.
+Primary integer fallback decodes always raise Undefined. ARM11 Thumb
+`BF20`/`BF30`/`BF40` execute WFE/WFI/SEV, with other `BFxx` encodings Undefined,
+including NOP/YIELD encodings that belong to later architectures. Unallocated
+ARM hint values execute as NOP. The decoder accepts measured field aliases of
+BXJ, packed arithmetic, CPS/SETEND and CLREX, while rejecting reserved PLD
+shapes; ARM9 retains its measured P=0 PLD and unconditional BKPT behavior.
+Other unimplemented hardware instructions raise Undefined by default.
+The process-only option below instead logs and skips those unimplemented
+decodes on selected CPU types; it does not suppress primary integer fallbacks
+or the architectural traps listed above:
 
 ```sh
-3beans --firm homebrew.firm --trap-unhandled-instructions ARM9,ARM11
+3beans --firm homebrew.firm --skip-unhandled-instructions ARM9,ARM11
 ```
 
 Either CPU type can be selected alone. `ARM11` includes all its cores, including
-ones started later. This also covers unhandled coprocessor/VFP instruction
-decodes. Supported stubs and unknown CP15 register accesses retain their existing
+ones started later. Supported stubs and unknown CP15 register accesses retain their existing
 behavior. See [scripting and CLI documentation](scripting.md#unhandled-instruction-diagnostics).
 
-The option can trap valid hardware instructions missing from the emulator; such
+The default can trap valid hardware instructions missing from the emulator; such
 a trap is not evidence that the physical CPU considers that instruction undefined.
 
 ## Hardware verification still needed

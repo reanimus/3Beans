@@ -20,7 +20,7 @@
 #include "arm_interp.h"
 
 // ARM instruction lookup table, using bits 27-20 and 7-4 of an opcode
-// TODO: use separate functions for LDR/STR T-variants
+// Post-indexed word/byte handlers use W to select User permissions for T-variants.
 int (ArmInterp::*ArmInterp::armInstrs[])(uint32_t) = {
     &ArmInterp::_andLli, &ArmInterp::_andLlr, &ArmInterp::_andLri, &ArmInterp::_andLrr, // 0x000-0x003
     &ArmInterp::_andAri, &ArmInterp::_andArr, &ArmInterp::_andRri, &ArmInterp::_andRrr, // 0x004-0x007
@@ -40,7 +40,7 @@ int (ArmInterp::*ArmInterp::armInstrs[])(uint32_t) = {
     &ArmInterp::eorsAri, &ArmInterp::ldrsbPtrm, &ArmInterp::eorsRri, &ArmInterp::ldrshPtrm, // 0x03C-0x03F
     &ArmInterp::subLli, &ArmInterp::subLlr, &ArmInterp::subLri, &ArmInterp::subLrr, // 0x040-0x043
     &ArmInterp::subAri, &ArmInterp::subArr, &ArmInterp::subRri, &ArmInterp::subRrr, // 0x044-0x047
-    &ArmInterp::subLli, &ArmInterp::unkArm, &ArmInterp::subLri, &ArmInterp::strhPtim, // 0x048-0x04B
+    &ArmInterp::subLli, &ArmInterp::umaal, &ArmInterp::subLri, &ArmInterp::strhPtim, // 0x048-0x04B
     &ArmInterp::subAri, &ArmInterp::ldrdPtim, &ArmInterp::subRri, &ArmInterp::strdPtim, // 0x04C-0x04F
     &ArmInterp::subsLli, &ArmInterp::subsLlr, &ArmInterp::subsLri, &ArmInterp::subsLrr, // 0x050-0x053
     &ArmInterp::subsAri, &ArmInterp::subsArr, &ArmInterp::subsRri, &ArmInterp::subsRrr, // 0x054-0x057
@@ -94,7 +94,7 @@ int (ArmInterp::*ArmInterp::armInstrs[])(uint32_t) = {
     &ArmInterp::tstAri, &ArmInterp::tstArr, &ArmInterp::tstRri, &ArmInterp::tstRrr, // 0x114-0x117
     &ArmInterp::tstLli, &ArmInterp::unkArm, &ArmInterp::tstLri, &ArmInterp::ldrhOfrm, // 0x118-0x11B
     &ArmInterp::tstAri, &ArmInterp::ldrsbOfrm, &ArmInterp::tstRri, &ArmInterp::ldrshOfrm, // 0x11C-0x11F
-    &ArmInterp::msrRc, &ArmInterp::bx, &ArmInterp::unkArm, &ArmInterp::blxReg, // 0x120-0x123
+    &ArmInterp::msrRc, &ArmInterp::bx, &ArmInterp::bxj, &ArmInterp::blxReg, // 0x120-0x123
     &ArmInterp::unkArm, &ArmInterp::qsub, &ArmInterp::unkArm, &ArmInterp::bkpt, // 0x124-0x127
     &ArmInterp::smlawb, &ArmInterp::unkArm, &ArmInterp::smulwb, &ArmInterp::strhPrrm, // 0x128-0x12B
     &ArmInterp::smlawt, &ArmInterp::ldrdPrrm, &ArmInterp::smulwt, &ArmInterp::strdPrrm, // 0x12C-0x12F
@@ -410,34 +410,34 @@ int (ArmInterp::*ArmInterp::armInstrs[])(uint32_t) = {
     &ArmInterp::strPtrmar, &ArmInterp::unkArm, &ArmInterp::strPtrmrr, &ArmInterp::unkArm, // 0x604-0x607
     &ArmInterp::strPtrmll, &ArmInterp::unkArm, &ArmInterp::strPtrmlr, &ArmInterp::unkArm, // 0x608-0x60B
     &ArmInterp::strPtrmar, &ArmInterp::unkArm, &ArmInterp::strPtrmrr, &ArmInterp::unkArm, // 0x60C-0x60F
-    &ArmInterp::ldrPtrmll, &ArmInterp::sadd16, &ArmInterp::ldrPtrmlr, &ArmInterp::unkArm, // 0x610-0x613
-    &ArmInterp::ldrPtrmar, &ArmInterp::unkArm, &ArmInterp::ldrPtrmrr, &ArmInterp::ssub16, // 0x614-0x617
+    &ArmInterp::ldrPtrmll, &ArmInterp::sadd16, &ArmInterp::ldrPtrmlr, &ArmInterp::packedArithmetic, // 0x610-0x613
+    &ArmInterp::ldrPtrmar, &ArmInterp::packedArithmetic, &ArmInterp::ldrPtrmrr, &ArmInterp::ssub16, // 0x614-0x617
     &ArmInterp::ldrPtrmll, &ArmInterp::sadd8, &ArmInterp::ldrPtrmlr, &ArmInterp::unkArm, // 0x618-0x61B
     &ArmInterp::ldrPtrmar, &ArmInterp::unkArm, &ArmInterp::ldrPtrmrr, &ArmInterp::ssub8, // 0x61C-0x61F
-    &ArmInterp::strPtrmll, &ArmInterp::unkArm, &ArmInterp::strPtrmlr, &ArmInterp::unkArm, // 0x620-0x623
-    &ArmInterp::strPtrmar, &ArmInterp::unkArm, &ArmInterp::strPtrmrr, &ArmInterp::qsub16, // 0x624-0x627
-    &ArmInterp::strPtrmll, &ArmInterp::unkArm, &ArmInterp::strPtrmlr, &ArmInterp::unkArm, // 0x628-0x62B
+    &ArmInterp::strPtrmll, &ArmInterp::packedArithmetic, &ArmInterp::strPtrmlr, &ArmInterp::packedArithmetic, // 0x620-0x623
+    &ArmInterp::strPtrmar, &ArmInterp::packedArithmetic, &ArmInterp::strPtrmrr, &ArmInterp::qsub16, // 0x624-0x627
+    &ArmInterp::strPtrmll, &ArmInterp::packedArithmetic, &ArmInterp::strPtrmlr, &ArmInterp::unkArm, // 0x628-0x62B
     &ArmInterp::strPtrmar, &ArmInterp::unkArm, &ArmInterp::strPtrmrr, &ArmInterp::qsub8, // 0x62C-0x62F
-    &ArmInterp::ldrPtrmll, &ArmInterp::unkArm, &ArmInterp::ldrPtrmlr, &ArmInterp::unkArm, // 0x630-0x633
-    &ArmInterp::ldrPtrmar, &ArmInterp::unkArm, &ArmInterp::ldrPtrmrr, &ArmInterp::unkArm, // 0x634-0x637
-    &ArmInterp::ldrPtrmll, &ArmInterp::unkArm, &ArmInterp::ldrPtrmlr, &ArmInterp::unkArm, // 0x638-0x63B
-    &ArmInterp::ldrPtrmar, &ArmInterp::unkArm, &ArmInterp::ldrPtrmrr, &ArmInterp::unkArm, // 0x63C-0x63F
+    &ArmInterp::ldrPtrmll, &ArmInterp::packedArithmetic, &ArmInterp::ldrPtrmlr, &ArmInterp::packedArithmetic, // 0x630-0x633
+    &ArmInterp::ldrPtrmar, &ArmInterp::packedArithmetic, &ArmInterp::ldrPtrmrr, &ArmInterp::packedArithmetic, // 0x634-0x637
+    &ArmInterp::ldrPtrmll, &ArmInterp::packedArithmetic, &ArmInterp::ldrPtrmlr, &ArmInterp::unkArm, // 0x638-0x63B
+    &ArmInterp::ldrPtrmar, &ArmInterp::unkArm, &ArmInterp::ldrPtrmrr, &ArmInterp::packedArithmetic, // 0x63C-0x63F
     &ArmInterp::strbPtrmll, &ArmInterp::unkArm, &ArmInterp::strbPtrmlr, &ArmInterp::unkArm, // 0x640-0x643
     &ArmInterp::strbPtrmar, &ArmInterp::unkArm, &ArmInterp::strbPtrmrr, &ArmInterp::unkArm, // 0x644-0x647
     &ArmInterp::strbPtrmll, &ArmInterp::unkArm, &ArmInterp::strbPtrmlr, &ArmInterp::unkArm, // 0x648-0x64B
     &ArmInterp::strbPtrmar, &ArmInterp::unkArm, &ArmInterp::strbPtrmrr, &ArmInterp::unkArm, // 0x64C-0x64F
-    &ArmInterp::ldrbPtrmll, &ArmInterp::uadd16, &ArmInterp::ldrbPtrmlr, &ArmInterp::unkArm, // 0x650-0x653
-    &ArmInterp::ldrbPtrmar, &ArmInterp::unkArm, &ArmInterp::ldrbPtrmrr, &ArmInterp::usub16, // 0x654-0x657
+    &ArmInterp::ldrbPtrmll, &ArmInterp::uadd16, &ArmInterp::ldrbPtrmlr, &ArmInterp::packedArithmetic, // 0x650-0x653
+    &ArmInterp::ldrbPtrmar, &ArmInterp::packedArithmetic, &ArmInterp::ldrbPtrmrr, &ArmInterp::usub16, // 0x654-0x657
     &ArmInterp::ldrbPtrmll, &ArmInterp::uadd8, &ArmInterp::ldrbPtrmlr, &ArmInterp::unkArm, // 0x658-0x65B
     &ArmInterp::ldrbPtrmar, &ArmInterp::unkArm, &ArmInterp::ldrbPtrmrr, &ArmInterp::usub8, // 0x65C-0x65F
-    &ArmInterp::strbPtrmll, &ArmInterp::uqadd16, &ArmInterp::strbPtrmlr, &ArmInterp::unkArm, // 0x660-0x663
-    &ArmInterp::strbPtrmar, &ArmInterp::unkArm, &ArmInterp::strbPtrmrr, &ArmInterp::uqsub16, // 0x664-0x667
+    &ArmInterp::strbPtrmll, &ArmInterp::uqadd16, &ArmInterp::strbPtrmlr, &ArmInterp::packedArithmetic, // 0x660-0x663
+    &ArmInterp::strbPtrmar, &ArmInterp::packedArithmetic, &ArmInterp::strbPtrmrr, &ArmInterp::uqsub16, // 0x664-0x667
     &ArmInterp::strbPtrmll, &ArmInterp::uqadd8, &ArmInterp::strbPtrmlr, &ArmInterp::unkArm, // 0x668-0x66B
     &ArmInterp::strbPtrmar, &ArmInterp::unkArm, &ArmInterp::strbPtrmrr, &ArmInterp::uqsub8, // 0x66C-0x66F
-    &ArmInterp::ldrbPtrmll, &ArmInterp::uhadd16, &ArmInterp::ldrbPtrmlr, &ArmInterp::unkArm, // 0x670-0x673
-    &ArmInterp::ldrbPtrmar, &ArmInterp::unkArm, &ArmInterp::ldrbPtrmrr, &ArmInterp::unkArm, // 0x674-0x677
+    &ArmInterp::ldrbPtrmll, &ArmInterp::uhadd16, &ArmInterp::ldrbPtrmlr, &ArmInterp::packedArithmetic, // 0x670-0x673
+    &ArmInterp::ldrbPtrmar, &ArmInterp::packedArithmetic, &ArmInterp::ldrbPtrmrr, &ArmInterp::packedArithmetic, // 0x674-0x677
     &ArmInterp::ldrbPtrmll, &ArmInterp::uhadd8, &ArmInterp::ldrbPtrmlr, &ArmInterp::unkArm, // 0x678-0x67B
-    &ArmInterp::ldrbPtrmar, &ArmInterp::unkArm, &ArmInterp::ldrbPtrmrr, &ArmInterp::unkArm, // 0x67C-0x67F
+    &ArmInterp::ldrbPtrmar, &ArmInterp::unkArm, &ArmInterp::ldrbPtrmrr, &ArmInterp::packedArithmetic, // 0x67C-0x67F
     &ArmInterp::strPtrpll, &ArmInterp::pkhbt, &ArmInterp::strPtrplr, &ArmInterp::unkArm, // 0x680-0x683
     &ArmInterp::strPtrpar, &ArmInterp::pkhtb, &ArmInterp::strPtrprr, &ArmInterp::sxtab16, // 0x684-0x687
     &ArmInterp::strPtrpll, &ArmInterp::pkhbt, &ArmInterp::strPtrplr, &ArmInterp::sel, // 0x688-0x68B
@@ -470,8 +470,8 @@ int (ArmInterp::*ArmInterp::armInstrs[])(uint32_t) = {
     &ArmInterp::ldrbPtrpar, &ArmInterp::usatAri, &ArmInterp::ldrbPtrprr, &ArmInterp::uxtah, // 0x6F4-0x6F7
     &ArmInterp::ldrbPtrpll, &ArmInterp::usatLli, &ArmInterp::ldrbPtrplr, &ArmInterp::revsh, // 0x6F8-0x6FB
     &ArmInterp::ldrbPtrpar, &ArmInterp::usatAri, &ArmInterp::ldrbPtrprr, &ArmInterp::unkArm, // 0x6FC-0x6FF
-    &ArmInterp::strOfrmll, &ArmInterp::unkArm, &ArmInterp::strOfrmlr, &ArmInterp::unkArm, // 0x700-0x703
-    &ArmInterp::strOfrmar, &ArmInterp::unkArm, &ArmInterp::strOfrmrr, &ArmInterp::unkArm, // 0x704-0x707
+    &ArmInterp::strOfrmll, &ArmInterp::dualMultiply, &ArmInterp::strOfrmlr, &ArmInterp::dualMultiply, // 0x700-0x703
+    &ArmInterp::strOfrmar, &ArmInterp::dualMultiply, &ArmInterp::strOfrmrr, &ArmInterp::dualMultiply, // 0x704-0x707
     &ArmInterp::strOfrmll, &ArmInterp::unkArm, &ArmInterp::strOfrmlr, &ArmInterp::unkArm, // 0x708-0x70B
     &ArmInterp::strOfrmar, &ArmInterp::unkArm, &ArmInterp::strOfrmrr, &ArmInterp::unkArm, // 0x70C-0x70F
     &ArmInterp::ldrOfrmll, &ArmInterp::unkArm, &ArmInterp::ldrOfrmlr, &ArmInterp::unkArm, // 0x710-0x713
@@ -486,14 +486,14 @@ int (ArmInterp::*ArmInterp::armInstrs[])(uint32_t) = {
     &ArmInterp::ldrPrrmar, &ArmInterp::unkArm, &ArmInterp::ldrPrrmrr, &ArmInterp::unkArm, // 0x734-0x737
     &ArmInterp::ldrPrrmll, &ArmInterp::unkArm, &ArmInterp::ldrPrrmlr, &ArmInterp::unkArm, // 0x738-0x73B
     &ArmInterp::ldrPrrmar, &ArmInterp::unkArm, &ArmInterp::ldrPrrmrr, &ArmInterp::unkArm, // 0x73C-0x73F
-    &ArmInterp::strbOfrmll, &ArmInterp::unkArm, &ArmInterp::strbOfrmlr, &ArmInterp::unkArm, // 0x740-0x743
-    &ArmInterp::strbOfrmar, &ArmInterp::unkArm, &ArmInterp::strbOfrmrr, &ArmInterp::unkArm, // 0x744-0x747
+    &ArmInterp::strbOfrmll, &ArmInterp::dualMultiply, &ArmInterp::strbOfrmlr, &ArmInterp::dualMultiply, // 0x740-0x743
+    &ArmInterp::strbOfrmar, &ArmInterp::dualMultiply, &ArmInterp::strbOfrmrr, &ArmInterp::dualMultiply, // 0x744-0x747
     &ArmInterp::strbOfrmll, &ArmInterp::unkArm, &ArmInterp::strbOfrmlr, &ArmInterp::unkArm, // 0x748-0x74B
     &ArmInterp::strbOfrmar, &ArmInterp::unkArm, &ArmInterp::strbOfrmrr, &ArmInterp::unkArm, // 0x74C-0x74F
-    &ArmInterp::ldrbOfrmll, &ArmInterp::unkArm, &ArmInterp::ldrbOfrmlr, &ArmInterp::unkArm, // 0x750-0x753
+    &ArmInterp::ldrbOfrmll, &ArmInterp::highMultiply, &ArmInterp::ldrbOfrmlr, &ArmInterp::highMultiply, // 0x750-0x753
     &ArmInterp::ldrbOfrmar, &ArmInterp::unkArm, &ArmInterp::ldrbOfrmrr, &ArmInterp::unkArm, // 0x754-0x757
     &ArmInterp::ldrbOfrmll, &ArmInterp::unkArm, &ArmInterp::ldrbOfrmlr, &ArmInterp::unkArm, // 0x758-0x75B
-    &ArmInterp::ldrbOfrmar, &ArmInterp::unkArm, &ArmInterp::ldrbOfrmrr, &ArmInterp::unkArm, // 0x75C-0x75F
+    &ArmInterp::ldrbOfrmar, &ArmInterp::highMultiply, &ArmInterp::ldrbOfrmrr, &ArmInterp::highMultiply, // 0x75C-0x75F
     &ArmInterp::strbPrrmll, &ArmInterp::unkArm, &ArmInterp::strbPrrmlr, &ArmInterp::unkArm, // 0x760-0x763
     &ArmInterp::strbPrrmar, &ArmInterp::unkArm, &ArmInterp::strbPrrmrr, &ArmInterp::unkArm, // 0x764-0x767
     &ArmInterp::strbPrrmll, &ArmInterp::unkArm, &ArmInterp::strbPrrmlr, &ArmInterp::unkArm, // 0x768-0x76B
@@ -502,7 +502,7 @@ int (ArmInterp::*ArmInterp::armInstrs[])(uint32_t) = {
     &ArmInterp::ldrbPrrmar, &ArmInterp::unkArm, &ArmInterp::ldrbPrrmrr, &ArmInterp::unkArm, // 0x774-0x777
     &ArmInterp::ldrbPrrmll, &ArmInterp::unkArm, &ArmInterp::ldrbPrrmlr, &ArmInterp::unkArm, // 0x778-0x77B
     &ArmInterp::ldrbPrrmar, &ArmInterp::unkArm, &ArmInterp::ldrbPrrmrr, &ArmInterp::unkArm, // 0x77C-0x77F
-    &ArmInterp::strOfrpll, &ArmInterp::unkArm, &ArmInterp::strOfrplr, &ArmInterp::unkArm, // 0x780-0x783
+    &ArmInterp::strOfrpll, &ArmInterp::absoluteDifference, &ArmInterp::strOfrplr, &ArmInterp::unkArm, // 0x780-0x783
     &ArmInterp::strOfrpar, &ArmInterp::unkArm, &ArmInterp::strOfrprr, &ArmInterp::unkArm, // 0x784-0x787
     &ArmInterp::strOfrpll, &ArmInterp::unkArm, &ArmInterp::strOfrplr, &ArmInterp::unkArm, // 0x788-0x78B
     &ArmInterp::strOfrpar, &ArmInterp::unkArm, &ArmInterp::strOfrprr, &ArmInterp::unkArm, // 0x78C-0x78F
@@ -1232,7 +1232,7 @@ int (ArmInterp::*ArmInterp::thumbInstrs[])(uint16_t) = {
     &ArmInterp::unkThumb, &ArmInterp::unkThumb, &ArmInterp::unkThumb, &ArmInterp::unkThumb, // 0x2CC-0x2CF
     &ArmInterp::pushT, &ArmInterp::pushT, &ArmInterp::pushT, &ArmInterp::pushT, // 0x2D0-0x2D3
     &ArmInterp::pushLrT, &ArmInterp::pushLrT, &ArmInterp::pushLrT, &ArmInterp::pushLrT, // 0x2D4-0x2D7
-    &ArmInterp::unkThumb, &ArmInterp::unkThumb, &ArmInterp::unkThumb, &ArmInterp::unkThumb, // 0x2D8-0x2DB
+    &ArmInterp::unkThumb, &ArmInterp::cpsT, &ArmInterp::unkThumb, &ArmInterp::unkThumb, // 0x2D8-0x2DB
     &ArmInterp::unkThumb, &ArmInterp::unkThumb, &ArmInterp::unkThumb, &ArmInterp::unkThumb, // 0x2DC-0x2DF
     &ArmInterp::unkThumb, &ArmInterp::unkThumb, &ArmInterp::unkThumb, &ArmInterp::unkThumb, // 0x2E0-0x2E3
     &ArmInterp::unkThumb, &ArmInterp::unkThumb, &ArmInterp::unkThumb, &ArmInterp::unkThumb, // 0x2E4-0x2E7
@@ -1241,7 +1241,7 @@ int (ArmInterp::*ArmInterp::thumbInstrs[])(uint16_t) = {
     &ArmInterp::popT, &ArmInterp::popT, &ArmInterp::popT, &ArmInterp::popT, // 0x2F0-0x2F3
     &ArmInterp::popPcT, &ArmInterp::popPcT, &ArmInterp::popPcT, &ArmInterp::popPcT, // 0x2F4-0x2F7
     &ArmInterp::bkptT, &ArmInterp::bkptT, &ArmInterp::bkptT, &ArmInterp::bkptT, // 0x2F8-0x2FB
-    &ArmInterp::unkThumb, &ArmInterp::unkThumb, &ArmInterp::unkThumb, &ArmInterp::unkThumb, // 0x2FC-0x2FF
+    &ArmInterp::hintsT, &ArmInterp::hintsT, &ArmInterp::unkThumb, &ArmInterp::unkThumb, // 0x2FC-0x2FF
     &ArmInterp::stmiaT, &ArmInterp::stmiaT, &ArmInterp::stmiaT, &ArmInterp::stmiaT, // 0x300-0x303
     &ArmInterp::stmiaT, &ArmInterp::stmiaT, &ArmInterp::stmiaT, &ArmInterp::stmiaT, // 0x304-0x307
     &ArmInterp::stmiaT, &ArmInterp::stmiaT, &ArmInterp::stmiaT, &ArmInterp::stmiaT, // 0x308-0x30B

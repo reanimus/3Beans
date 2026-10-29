@@ -20,6 +20,7 @@
 #pragma once
 
 #include <cstdint>
+#include "../defines.h"
 
 class Core;
 
@@ -34,12 +35,13 @@ public:
     void initFirmLcd();
     void resetLcd();
     bool lcdPowered(int i) const;
+    uint8_t powerRequest() const { return mcuPowerRequest; }
 
     uint8_t readBusData(int i) { return i2cBusData[i]; }
     uint8_t readBusCnt(int i) { return i2cBusCnt[i]; }
 
     void writeBusData(int i, uint8_t value);
-    void writeBusCnt(int i, uint8_t value);
+    void writeBusCnt(int i, uint8_t value, CpuId cpu = ARM9);
 
 private:
     Core &core;
@@ -47,8 +49,10 @@ private:
     uint32_t writeCounts[3] = {};
     uint8_t devAddrs[3] = {};
     uint8_t regAddrs[3] = {};
+    CpuId accessCpu = ARM9;
     bool mcuInc = false;
     bool ramDirty = false;
+    uint8_t mcuPowerRequest = 0; // First system power request; retained until core replacement.
 
     uint8_t i2cBusData[3] = {};
     uint8_t i2cBusCnt[3] = {};
@@ -70,6 +74,7 @@ private:
     void writeMcu(uint8_t value);
 
     uint8_t readMcuIrqFlags(int i);
+    void updateMcuIrq();
     uint8_t readMcuIrqMask(int i);
     uint8_t readMcuRtcVal(int i);
     uint8_t readMcuRamData();

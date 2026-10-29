@@ -18,14 +18,8 @@
 */
 
 #include <cstring>
+#include <algorithm>
 #include "../core.h"
-
-template uint8_t Cp15::read(CpuId, uint32_t);
-template uint16_t Cp15::read(CpuId, uint32_t);
-template uint32_t Cp15::read(CpuId, uint32_t);
-template void Cp15::write(CpuId, uint32_t, uint8_t);
-template void Cp15::write(CpuId, uint32_t, uint16_t);
-template void Cp15::write(CpuId, uint32_t, uint32_t);
 
 void Cp15::reset() {
     // Reset relevant state for a system reboot
@@ -45,16 +39,247 @@ void Cp15::reset() {
     dtcmReg = itcmReg = 0;
 }
 
-uint8_t *Cp15::getReadPtr(CpuId id, uint32_t address) {
-    // Get a readable memory pointer to use for caching
-    if (id == ARM9) return tcmMap[address >> 12].read;
-    if (!mmuEnables[id]) return core.memory.memMap11[address >> 12].read;
-    MmuMap &map = mmuMaps[id][address >> 12];
-    if (map.tag != mmuTags[id]) updateEntry(id, address);
-    return map.read;
+// Memory and peripheral storage use little-endian bus values. CPU data
+// accesses convert at the boundary; instruction fetches never use CPSR.E.
+template <typename T> static T reverseBytes(T value) {
+    T result = 0;
+    for (unsigned i = 0; i < sizeof(T); ++i) {
+        result = T((result << 8) | (value & 0xFF));
+        value >>= 8;
+    }
+    return result;
 }
 
-uint32_t Cp15::mmuTranslate(CpuId id, uint32_t address) {
+template uint16_t Cp15::readCode(CpuId, uint32_t);
+template uint32_t Cp15::readCode(CpuId, uint32_t);
+
+template uint8_t Cp15::read(CpuId, uint32_t, bool);
+template uint16_t Cp15::read(CpuId, uint32_t, bool);
+template uint32_t Cp15::read(CpuId, uint32_t, bool);
+template void Cp15::write(CpuId, uint32_t, uint8_t, bool);
+template void Cp15::write(CpuId, uint32_t, uint16_t, bool);
+template void Cp15::write(CpuId, uint32_t, uint32_t, bool);
+
+void Cp15::setCacheDiagnostics(bool enabled) {
+    cacheDiagnostics = enabled;
+    cacheLines.clear(); cacheIssues.clear(); cacheOverflow = false;
+}
+
+std::vector<Cp15::CacheIssue> Cp15::takeCacheIssues() {
+    // A truncated trace must never be mistaken for a successful coherence test.
+    if (cacheOverflow) throw std::runtime_error("Cache diagnostics capacity exceeded; disable and re-enable to reset");
+    std::vector<CacheIssue> result;
+    result.swap(cacheIssues);
+    return result;
+}
+
+void Cp15::cacheIssue(const char *kind, const char *engine, CpuId id, CpuId owner,
+                     uint32_t address, unsigned width) {
+    if (cacheIssues.size() >= 65536) { cacheOverflow = true; return; }
+    cacheIssues.push_back({kind, engine, id, owner, address,
+        engine || !core.observingData ? 0 : core.instructionAddress, width, core.currentCycle()});
+}
+
+unsigned Cp15::cachePolicy(CpuId id, uint32_t address, const MmuMap *mapping) {
+    if (!(ctrlRegs[id] & BIT(2))) return 0;
+    if (id == ARM9) {
+        if (!(ctrlRegs[id] & BIT(0))) return 0;
+        for (int region = 7; region >= 0; --region) {
+            uint32_t entry = mpuRegions[region];
+            unsigned size = (entry >> 1) & 31;
+            if (!(entry & 1) || size < 11) continue;
+            uint32_t mask = size == 31 ? 0 : ~uint32_t((uint64_t(1) << (size + 1)) - 1);
+            if ((address & mask) != (entry & mask)) continue;
+            if (!(mpuCacheable[0] & BIT(region))) return 0;
+            return (mpuBufferable & BIT(region)) ? 2 : 1; // WB / WT
+        }
+        return 0;
+    }
+    if (!mapping) return 0; // ARM11 MMU off is noncacheable.
+    return cachePolicy11(id, memoryAttributes(id, *mapping));
+}
+
+unsigned Cp15::cachePolicy11(CpuId id, uint32_t attributes) const {
+    if (!mmuEnables[id] || !(ctrlRegs[id] & BIT(2)) || !(attributes & 0x80)) return 0;
+    // PAR[5:4] is inner, PAR[3:2] outer (DDI0360F Table 3-32). MPCore
+    // treats both inner WB encodings as WBWA, and WT as noncacheable (5-5).
+    unsigned inner = (attributes >> 4) & 3;
+    if (inner != 1 && inner != 3) return 0;
+    // Shared Normal also needs local SMP and SCU coherency (5.7.1).
+    // Policy 3 identifies these coherent lines for the diagnostic tracker.
+    if (attributes & 0x100)
+        return smpEnabled(id) && (core.interrupts.readMpScuControl() & 1) ? 3 : 0;
+    return 2;
+}
+
+void Cp15::diagnoseCpuAccess(CpuId id, uint32_t address, unsigned width, bool write) {
+    uint32_t physical = address;
+    const MmuMap *mapping = nullptr;
+    if (id != ARM9 && mmuEnables[id]) {
+        mapping = &mmuMaps[id][address >> 12]; // Access has already checked/filled it.
+        physical = mapping->addr | (address & 0xFFF);
+    }
+    auto &bus = (id == ARM9 ? core.memory.memMap9 : core.memory.memMap11)[physical >> 12];
+    uint8_t *data = write ? bus.write : bus.read;
+    if (!data) return;
+    if (id == ARM9) {
+        const auto &tcm = tcmMap[address >> 12];
+        // TCM is private storage and bypasses data-cache allocation.
+        if ((write ? tcm.write : tcm.read) != data) return;
+    }
+    diagnoseAccess(nullptr, id, physical, data + (physical & 0xFFF), width, write,
+                   cachePolicy(id, address, mapping));
+}
+
+void Cp15::diagnoseDeviceAccess(const char *engine, CpuId bus, uint32_t address, unsigned width, bool write) {
+    if (!cacheDiagnostics) return;
+    // Cover page boundaries and physical aliases without touching MMIO.
+    for (unsigned i = 0; i < width;) {
+        uint32_t physical = address + i;
+        unsigned chunk = std::min(width - i, 0x1000U - (physical & 0xFFF));
+        auto &map = (bus == ARM9 ? core.memory.memMap9 : core.memory.memMap11)[physical >> 12];
+        uint8_t *data = write ? map.write : map.read;
+        if (data) diagnoseAccess(engine, bus, physical, data + (physical & 0xFFF), chunk, write, 0);
+        i += chunk;
+    }
+}
+
+void Cp15::diagnoseAccess(const char *engine, CpuId id, uint32_t physical, uint8_t *data,
+                         unsigned width, bool write, unsigned policy) {
+    for (unsigned offset = 0; offset < width;) {
+        // Backing arrays need not have 32-byte host alignment. Subtract the
+        // guest line offset instead of rounding the host pointer down.
+        uintptr_t key = uintptr_t(data + offset) - ((physical + offset) & 31);
+        unsigned chunk = std::min(width - offset, 32U - ((physical + offset) & 31));
+        auto found = cacheLines.find(key);
+        if (found == cacheLines.end()) {
+            if (!policy) { offset += chunk; continue; }
+            if (cacheLines.size() >= 1048576) { cacheOverflow = true; return; }
+            found = cacheLines.emplace(key, CacheLine{}).first;
+            found->second.physical = (physical + offset) & ~31U;
+        }
+        auto &line = found->second;
+        uint8_t self = engine ? 0 : BIT(id);
+        uint8_t peers = 0;
+        if (policy == 3) {
+            unsigned count = core.n3dsMode ? 4 : 2;
+            for (unsigned cpu = 0; cpu < count; ++cpu)
+                if (smpEnabled(CpuId(cpu))) peers |= line.coherent & BIT(cpu);
+            peers &= ~self;
+        }
+        uint8_t dirty = line.dirty & ~((policy ? self : 0) | peers);
+        for (int owner = 0; owner < MAX_CPUS; ++owner)
+            if (dirty & BIT(owner))
+                cacheIssue(write ? "dirty-overwrite" : "dirty-read", engine, id, CpuId(owner), physical + offset, chunk);
+        // Snooping cannot repair data made stale by a noncoherent master.
+        // Both dirty migration and clean direct data intervention can supply
+        // an externally stale peer's data. Report even this first fill.
+        if (policy && !(line.valid & self) && (line.stale & peers)) line.stale |= self;
+        if (policy && (line.stale & self))
+            cacheIssue(write ? "stale-write" : "stale-read", engine, id, id, physical + offset, chunk);
+        // A first fill from memory while another cache owns dirty data is
+        // itself stale, even after that owner subsequently cleans the line.
+        if (policy && dirty && !write) line.stale |= self;
+        if (write) {
+            // Coherent writes invalidate peer copies and hand off dirty
+            // ownership. ARM9, DMA and noncoherent copies still need software
+            // maintenance. Keep dirty obligations until an explicit clean;
+            // this tracker does not predict MESI writebacks or replacement.
+            line.valid &= ~peers; line.dirty &= ~peers;
+            line.stale &= ~peers; line.coherent &= ~peers;
+            line.stale |= line.valid & ~self;
+            // An uncached alias does not snoop even this CPU's cached copy.
+            if (!policy) line.stale |= line.valid;
+            if (policy >= 2) line.dirty |= self;
+        }
+        if (policy) {
+            line.valid |= self;
+            if (policy == 3) line.coherent |= self;
+            else line.coherent &= ~self;
+        }
+        offset += chunk;
+    }
+}
+
+bool Cp15::cacheMaintenance(CpuId id, unsigned cm, unsigned cp, uint32_t value) {
+    // Documented D-cache maintenance only. I-cache, BTAC, barriers and the
+    // undocumented c7 aliases must not silently clean dirty data.
+    bool invalidate = cm == 6 || cm == 7 || cm == 14;
+    bool clean = cm == 10 || cm == 14;
+    if ((!invalidate && !clean) || cp > 1 || (cm == 7 && cp != 0)) return false;
+    bool monitor = invalidate && id != ARM9 && core.arms[id].exclusive;
+    if (!cacheDiagnostics && !monitor) return true;
+    uintptr_t key = 0;
+    if (cp == 1) {
+        uint32_t address = modifiedAddress(id, value), physical = address;
+        if (id != ARM9 && mmuEnables[id]) {
+            try {
+                auto &map = mmuMaps[id][address >> 12];
+                if (map.tag != mmuTags[id] || ((map.attributes & BIT(7)) && map.asid != uint8_t(contextIdRegs[id])))
+                    updateEntry(id, address);
+                physical = map.addr | (address & 0xFFF);
+            } catch (const ArmMemoryFault&) { return true; }
+        }
+        // Invalidation loses the local tag for the whole 32-byte cache line,
+        // even when the maintained byte lies outside the tagged access itself.
+        if (monitor && (physical & ~31U) == (core.arms[id].excAddress & ~31U))
+            core.arms[id].exclusive = false;
+        if (!cacheDiagnostics) return true;
+        uint8_t *data = (id == ARM9 ? core.memory.memMap9 : core.memory.memMap11)[physical >> 12].read;
+        if (!data) return true;
+        key = uintptr_t(data + (physical & 0xFFF)) - (physical & 31);
+    }
+    else if (monitor) core.arms[id].exclusive = false;
+    if (!cacheDiagnostics) return true;
+    auto it = cp == 1 ? cacheLines.find(key) : cacheLines.begin();
+    while (it != cacheLines.end()) {
+        auto &line = it->second;
+        uint8_t self = BIT(id);
+        if (invalidate && !clean && (line.dirty & self))
+            cacheIssue("dirty-invalidate", nullptr, id, id, line.physical, 32);
+        if (clean) line.dirty &= ~self;
+        if (invalidate) {
+            line.valid &= ~self; line.dirty &= ~self; line.stale &= ~self;
+            line.coherent &= ~self;
+        }
+        if (!line.valid) it = cacheLines.erase(it);
+        else ++it;
+        if (cp == 1) break;
+    }
+    return true;
+}
+
+uint32_t Cp15::modifiedAddress(CpuId id, uint32_t address) const {
+    return id != ARM9 && mmuEnables[id] && address < 0x02000000 ? address | fcseRegs[id] : address;
+}
+
+uint8_t *Cp15::getReadPtr(CpuId id, uint32_t address, bool instruction, unsigned width) {
+    address = modifiedAddress(id, address);
+    uint32_t physical = address, domain = 0;
+    uint8_t *data;
+    // Direct data spans must use data permissions, including on ARM9. Callers
+    // bound spans to 1KB so legacy ARM11 subpage permissions cannot be skipped.
+    if (id == ARM9) {
+        checkMpu9(address, false, instruction, false);
+        data = tcmMap[address >> 12].read;
+    }
+    else if (mmuEnables[id]) {
+        MmuMap &map = mmuMaps[id][address >> 12];
+        if (map.tag != mmuTags[id] || ((map.attributes & BIT(7)) && map.asid != uint8_t(contextIdRegs[id])))
+            updateEntry(id, address);
+        checkAccess(id, address, map, false, instruction, (core.arms[id].cpsr & 31) == 0x10);
+        physical = map.addr | (address & 0xFFF);
+        domain = (map.attributes & 15) << 4;
+        data = map.read;
+    }
+    else data = core.memory.memMap11[address >> 12].read;
+    if (id != ARM9 || !data)
+        if (uint32_t fault = core.memory.cpuBusFault(id, physical, width, false, instruction))
+            throw ArmMemoryFault(address, fault | domain);
+    return data;
+}
+
+uint32_t Cp15::mmuTranslate(CpuId id, uint32_t address, MmuMap *mapping) {
     // Check control value X to determine the table base address
     uint32_t base;
     if (tlbCtrlRegs[id]) {
@@ -67,30 +292,143 @@ uint32_t Cp15::mmuTranslate(CpuId id, uint32_t address) {
         base = (tlbBase0Regs[id] & 0xFFFFC000);
     }
 
-    // Translate a virtual address to physical using MMU translation tables
-    // TODO: handle all the extra bits
-    uint32_t entry = core.memory.read<uint32_t>(id, base + ((address >> 18) & 0x3FFC));
+    // Cache descriptor permissions alongside the mapping. Domain control is
+    // consulted on every access; S/R and descriptor format are TLB attributes.
+    auto permissions = [&](uint32_t descriptor, unsigned domain, bool page, bool large) {
+        // Access-bit faults occur during the walk, before domain/AP checks.
+        // Do not cache the failed descriptor: software can set AP[0] and retry
+        // without invalidating the TLB (DDI 0360F, sections 5.5.4 and 5.9.4).
+        if ((ctrlRegs[id] & (BIT(29) | BIT(23))) == (BIT(29) | BIT(23)) &&
+            !(descriptor & (page ? BIT(4) : BIT(10))))
+            throw ArmMemoryFault(address, page ? 6 | (domain << 4) : 3);
+        if (!mapping) return;
+        mapping->descriptor = descriptor;
+        mapping->attributes = domain | (page ? BIT(4) : 0) | (large ? BIT(5) : 0) |
+            ((ctrlRegs[id] & BIT(23)) ? BIT(6) : 0) | (ctrlRegs[id] & 0x300) |
+            ((ctrlRegs[id] & BIT(23)) && (descriptor & (page ? BIT(11) : BIT(17))) ? BIT(7) : 0);
+    };
+    // Translate a virtual address using first- and second-level descriptors.
+    auto descriptor = [&](uint32_t physical, uint32_t status) {
+        if (uint32_t fault = core.memory.cpuBusFault(id, physical, 4, false, false))
+            throw ArmMemoryFault(address, status | (fault & BIT(12)));
+        return core.memory.read<uint32_t>(id, physical);
+    };
+    uint32_t entry = descriptor(base + ((address >> 18) & 0x3FFC), 12);
+    if (ctrlRegs[id] & BIT(25)) entry = reverseBytes(entry);
     switch (entry & 0x3) {
-    case 0x1: // Coarse
-        entry = core.memory.read<uint32_t>(id, (entry & 0xFFFFFC00) + ((address >> 10) & 0x3FC));
+    case 0x1: { // Coarse
+        uint32_t domain = (entry >> 5) & 15;
+        entry = descriptor((entry & 0xFFFFFC00) + ((address >> 10) & 0x3FC), 14 | (domain << 4));
+        if (ctrlRegs[id] & BIT(25)) entry = reverseBytes(entry);
         switch (entry & 0x3) {
         case 0x1: // 64KB large page
+            permissions(entry, domain, true, true);
             return (entry & 0xFFFF0000) | (address & 0xFFFF);
         case 0x2: case 0x3: // 4KB small page
+            permissions(entry, domain, true, false);
             return (entry & 0xFFFFF000) | (address & 0xFFF);
         }
-        break;
+        throw ArmMemoryFault(address, 7 | (domain << 4));
+    }
 
     case 0x2: // Section
+        permissions(entry, (entry & BIT(18)) ? 0 : (entry >> 5) & 15, false, false);
         if (entry & BIT(18)) // 16MB supersection
             return (entry & 0xFF000000) | (address & 0xFFFFFF);
         else // 1MB section
             return (entry & 0xFFF00000) | (address & 0xFFFFF);
     }
 
-    // Catch unhandled translation table entries
-    LOG_CRIT("Unhandled ARM11 core %d MMU translation fault at 0x%X\n", id, address);
-    return address;
+    // Invalid descriptors never fall back to an identity mapping.
+    throw ArmMemoryFault(address, 5);
+}
+
+void Cp15::checkAccess(CpuId id, uint32_t address, const MmuMap &map, bool write, bool instruction, bool user) {
+    unsigned domain = map.attributes & 15;
+    bool page = map.attributes & BIT(4), large = map.attributes & BIT(5), extended = map.attributes & BIT(6);
+    unsigned ap;
+    bool xn = false;
+    if (!page) {
+        ap = (map.descriptor >> 10) & 3;
+        if (extended) { ap |= (map.descriptor >> 13) & 4; xn = map.descriptor & BIT(4); }
+    } else if (extended) {
+        ap = ((map.descriptor >> 4) & 3) | ((map.descriptor >> 7) & 4);
+        xn = map.descriptor & (large ? BIT(15) : BIT(0));
+    } else {
+        unsigned subpage = (address >> (large ? 14 : 10)) & 3;
+        ap = (map.descriptor >> (4 + subpage * 2)) & 3;
+    }
+    unsigned mode = (domainRegs[id] >> (domain * 2)) & 3;
+    if (mode == 0 || mode == 2) throw ArmMemoryFault(address, (page ? 11 : 9) | (domain << 4), write);
+    if (mode == 3) return; // Domain manager bypasses access permissions.
+    bool allowed = false;
+    switch (ap) {
+    case 0: // Legacy S/R combinations, retained with the cached translation
+        allowed = !write && ((map.attributes & 0x300) == 0x200 ||
+                             (!user && (map.attributes & 0x300) == 0x100));
+        break;
+    case 1: allowed = !user; break;
+    case 2: allowed = !user || !write; break;
+    case 3: allowed = true; break;
+    case 5: allowed = !user && !write; break;
+    case 6: case 7: allowed = !write; break;
+    }
+    if (!allowed || (instruction && xn))
+        throw ArmMemoryFault(address, (page ? 15 : 13) | (domain << 4), write);
+}
+
+void Cp15::recordFault(CpuId id, uint32_t address, uint32_t status, bool instruction, bool write) {
+    if (id == ARM9) return;
+    // MPCore records ordinary aborts in DSCR even with debug disabled.
+    auto &dscr = core.arms[id].debugStatus;
+    bool debug = (status & 0x40F) == 2;
+    dscr = (dscr & ~0x3CU) | ((debug ? (instruction ? 3U : 2U) : (instruction ? 7U : 6U)) << 2);
+    if (!debug) dscr |= (status & 0x40F) == 0x406 ? BIT(7) : BIT(6);
+    if (instruction) instructionFaultRegs[id] = status & 0x140F;
+    else {
+        dataFaultRegs[id] = status | (write ? BIT(11) : 0);
+        if ((status & 0x40F) == 0x406) return; // Imprecise external abort: neither FAR nor WFAR is written.
+        faultAddressRegs[id] = address;
+        // DDI0360F Table 5-12: MMU/alignment and external table-walk
+        // faults update WFAR (architecturally unpredictable). The console
+        // also uses this PC value for precise external data aborts.
+        if (core.arms[id].executingInstruction)
+            watchFaultAddressRegs[id] = core.arms[id].executingAddress + ((core.arms[id].cpsr & BIT(5)) ? 4 : 8);
+    }
+}
+
+bool Cp15::dataBusFault(CpuId id, uint32_t address, uint32_t status, uint32_t attributes, bool write) {
+    auto& cpu = core.arms[id];
+    // Debugger/logical inspection always reports a synchronous host fault.
+    if (id == ARM9 || !cpu.executingInstruction) throw ArmMemoryFault(address,status,write);
+    bool writeback = cachePolicy11(id,attributes) >= 2;
+    bool swap = !(cpu.cpsr & BIT(5)) && (cpu.executingOpcode & 0x0FB00FF0) == 0x01000090;
+    if (!(attributes & 0xC0) || (swap && !writeback)) throw ArmMemoryFault(address,status,write);
+    cpu.dataAccessFailed = true;
+    if (!cpu.pendingAbort) {
+        // Imprecise status 0b10110 has no meaningful address/domain. A WB
+        // store/SWP fails on its linefill read, so reports WnR=0.
+        cpu.pendingAbort = (status & BIT(12)) | 0x406 | (write && !writeback ? BIT(11) : 0);
+        // Synchronous transactions retire here; one subsequent instruction
+        // represents buffered completion. DSB can drain this delay explicitly.
+        cpu.abortDelay = write || writeback ? 1 : 0;
+    }
+    return true;
+}
+
+void Cp15::prefetchData(CpuId id, uint32_t address) {
+    if (id == ARM9 || !mmuEnables[id] || !(ctrlRegs[id] & BIT(2))) return;
+    address = modifiedAddress(id,address);
+    try {
+        auto& map = mmuMaps[id][address >> 12];
+        if (map.tag != mmuTags[id] || ((map.attributes & BIT(7)) && map.asid != uint8_t(contextIdRegs[id])))
+            updateEntry(id,address);
+        checkAccess(id,address,map,false,false,(core.arms[id].cpsr&31) == 0x10);
+        if (cachePolicy(id,address,&map) < 2) return;
+        // PLD can initiate a WB linefill, including the null-access latch,
+        // but an unsuccessful hint never generates an architectural abort.
+        core.memory.cpuBusFault(id,map.addr|(address&0xFFF),1,false,false);
+    } catch (const ArmMemoryFault&) {}
 }
 
 void Cp15::mmuInvalidate(CpuId id) {
@@ -101,15 +439,74 @@ void Cp15::mmuInvalidate(CpuId id) {
     mmuTags[id] = 1;
 }
 
+void Cp15::invalidateAsid(CpuId id, uint8_t asid) {
+    for (auto& locked : lockedTranslations[id])
+        if ((locked.mapping.attributes & BIT(7)) && locked.mapping.asid == asid) locked.mapping.tag = 0;
+    // Global entries match every ASID and are explicitly spared by TLBIASID.
+    for (auto& map : mmuMaps[id])
+        if (map.tag == mmuTags[id] && (map.attributes & BIT(7)) && map.asid == asid) map.tag = 0;
+    core.arms[id].invalidatePc();
+}
+
+void Cp15::invalidateMva(CpuId id, uint32_t value, bool allAsids) {
+    for (auto& locked : lockedTranslations[id])
+        if (locked.mapping.tag && (value & locked.mask) == locked.virtualBase &&
+            (allAsids || !(locked.mapping.attributes & BIT(7)) || locked.mapping.asid == uint8_t(value)))
+            locked.mapping.tag = 0;
+    // A cached descriptor can cover up to a 16 MiB supersection. Invalidate
+    // every cached 4 KiB fragment of the matching architectural translation.
+    uint32_t first = (value & 0xFF000000) >> 12;
+    for (uint32_t i = first; i < first + 0x1000; ++i) {
+        auto& map = mmuMaps[id][i];
+        if (map.tag != mmuTags[id]) continue;
+        uint32_t mask = (map.attributes & BIT(4)) ?
+            ((map.attributes & BIT(5)) ? 0xFFFF0000 : 0xFFFFF000) :
+            ((map.descriptor & BIT(18)) ? 0xFF000000 : 0xFFF00000);
+        if (((i << 12) & mask) != (value & mask)) continue;
+        if (allAsids || !(map.attributes & BIT(7)) || map.asid == uint8_t(value)) map.tag = 0;
+    }
+    core.arms[id].invalidatePc();
+}
+
 void Cp15::updateEntry(CpuId id, uint32_t address) {
     // Cache an MMU read/write mapping with the current tag
     MmuMap &map = mmuMaps[id][address >> 12];
-    address = mmuTranslate(id, address);
+    uint32_t virtualAddress = address;
+    bool hit = false;
+    for (const auto& locked : lockedTranslations[id]) {
+        if (!locked.mapping.tag || (address & locked.mask) != locked.virtualBase ||
+            ((locked.mapping.attributes & BIT(7)) && locked.mapping.asid != uint8_t(contextIdRegs[id]))) continue;
+        map = locked.mapping;
+        address = locked.physicalBase | (address & ~locked.mask);
+        hit = true;
+        break;
+    }
+    if (!hit) {
+        address = mmuTranslate(id, address, &map);
+        map.asid = uint8_t(contextIdRegs[id]);
+        if (lockdownRegs[id] & 1) {
+            auto& locked = lockedTranslations[id][(lockdownRegs[id] >> 26) & 7];
+            locked.mapping = map;
+            locked.mapping.tag = 1;
+            locked.mask = (map.attributes & BIT(4)) ?
+                ((map.attributes & BIT(5)) ? 0xFFFF0000 : 0xFFFFF000) :
+                ((map.descriptor & BIT(18)) ? 0xFF000000 : 0xFFF00000);
+            locked.virtualBase = virtualAddress & locked.mask;
+            locked.physicalBase = address & locked.mask;
+            // Discard software fragments of the replaced victim. Other locked
+            // entries survive and can repopulate their fragments on demand.
+            mmuInvalidate(id);
+            // Tag wrap clears the software map array; keep the descriptor
+            // staged in the locked slot when rebuilding this fragment.
+            map = locked.mapping;
+        }
+    }
     map.read = core.memory.memMap11[address >> 12].read;
     map.write = core.memory.memMap11[address >> 12].write;
     map.memTag = &core.memory.memMap11[address >> 12].tag;
     map.addr = (address & ~0xFFF);
     map.tag = mmuTags[id];
+    map.asid = uint8_t(contextIdRegs[id]);
 }
 
 void Cp15::updateMap9(uint32_t start, uint32_t end) {
@@ -134,36 +531,91 @@ void Cp15::updateMap9(uint32_t start, uint32_t end) {
     }
 }
 
-template <typename T> T Cp15::read(CpuId id, uint32_t address) {
-    T value = readImpl<T>(id, address);
-    if ((core.watchReads & BIT(id)) && core.observingData)
+void Cp15::checkMpu9(uint32_t address, bool write, bool instruction, bool forceUser) {
+    if (!(ctrlRegs[ARM9] & BIT(0))) return;
+    bool user = forceUser || (core.arms[ARM9].cpsr & 31) == 0x10;
+    for (int region = 7; region >= 0; --region) {
+        uint32_t entry = mpuRegions[region];
+        unsigned size = (entry >> 1) & 31;
+        if (!(entry & 1) || size < 11) continue; // Reserved sizes: no match
+        uint32_t mask = size == 31 ? 0 : ~uint32_t((uint64_t(1) << (size + 1)) - 1);
+        if ((address & mask) != (entry & mask)) continue;
+        unsigned ap = (mpuPermissions[instruction] >> (region * 4)) & 15;
+        bool allowed = false;
+        switch (ap) {
+        case 1: allowed = !user; break;
+        case 2: allowed = !user || !write; break;
+        case 3: allowed = true; break;
+        case 5: allowed = !user && !write; break;
+        case 6: allowed = !write; break;
+        }
+        if (allowed) return;
+        break; // A denied high-priority region cannot fall through to another.
+    }
+    // ARM946E-S has no fault-status/address registers; the common exception
+    // transport uses a nonzero status to defer instruction faults in the pipeline.
+    throw ArmMemoryFault(address, 13, write);
+}
+
+template <typename T> T Cp15::readCode(CpuId id, uint32_t address) {
+    return readImpl<T>(id, address, false, true);
+}
+
+template <typename T> T Cp15::read(CpuId id, uint32_t address, bool forceUser) {
+    core.arms[id].dataAccessFailed = false;
+    T value = readImpl<T>(id, address, forceUser);
+    if (id != ARM9 && (core.arms[id].cpsr & BIT(9))) value = reverseBytes(value);
+    if ((core.watchReads & BIT(id)) && core.observingData && !core.arms[id].dataAccessFailed)
         core.memoryAccess(id, id == ARM9 ? address & ~(sizeof(T) - 1) : address, sizeof(T), false, value);
     return value;
 }
 
-template <typename T> T Cp15::readImpl(CpuId id, uint32_t address) {
-    if (id != ARM9 && (address & 0xFFF) + sizeof(T) > 0x1000) {
+template <typename T> T Cp15::readImpl(CpuId id, uint32_t address, bool forceUser, bool instruction) {
+    const uint32_t faultAddress = modifiedAddress(id, address);
+    if (!instruction) checkDataAlignment(id, address, sizeof(T), false);
+    if (id != ARM9 && (address & 0x3FF) + sizeof(T) > 0x400) {
         T value = 0;
-        for (unsigned i = 0; i < sizeof(T); ++i) value |= T(readImpl<uint8_t>(id, address + i)) << (8 * i);
+        for (unsigned i = 0; i < sizeof(T); ++i) value |= T(readImpl<uint8_t>(id, address + i, forceUser, instruction)) << (8 * i);
         return value;
     }
+    address = modifiedAddress(id, address);
+    uint32_t physicalAddress = address, domain = 0, attributes = 0x100;
     // Get a pointer to mapped readable memory if it exists
     uint8_t *data;
     if (id == ARM9) {
+        checkMpu9(address, false, instruction, forceUser);
         // Align the address and read from ARM9 memory with TCM
         address &= ~(sizeof(T) - 1);
+        physicalAddress = address;
         data = tcmMap[address >> 12].read;
     }
     else if (mmuEnables[id]) {
         // Read from ARM11 virtual memory, updating the cache if necessary
         MmuMap &map = mmuMaps[id][address >> 12];
-        if (map.tag != mmuTags[id]) updateEntry(id, address);
+        if (map.tag != mmuTags[id] || ((map.attributes & BIT(7)) && map.asid != uint8_t(contextIdRegs[id])))
+            updateEntry(id, address);
+        checkAccess(id, address, map, false, instruction, forceUser || (core.arms[id].cpsr & 31) == 0x10);
+        physicalAddress = map.addr | (address & 0xFFF);
+        domain = (map.attributes & 15) << 4;
+        attributes = memoryAttributes(id,map);
         if (!(data = map.read)) address = map.addr | (address & 0xFFF);
     }
     else {
         // Read from ARM11 physical memory
         data = core.memory.memMap11[address >> 12].read;
+        attributes = defaultMemoryAttributes(id);
     }
+
+    // A TCM hit never reaches the ARM9 external bus. ARM11 mappings must be
+    // checked by physical address even when a direct host pointer is cached.
+    if (id != ARM9 || !data)
+        if (uint32_t fault = core.memory.cpuBusFault(id, physicalAddress, sizeof(T), false, instruction)) {
+            if (instruction) throw ArmMemoryFault(faultAddress,fault|domain);
+            if (dataBusFault(id,faultAddress,fault|domain,attributes,false)) return 0;
+        }
+
+    if (data && !instruction && cacheDiagnostics && core.observingData)
+        diagnoseCpuAccess(id, address, sizeof(T), false);
 
     // Fall back to read handlers for special cases
     if (!data)
@@ -177,32 +629,47 @@ template <typename T> T Cp15::readImpl(CpuId id, uint32_t address) {
     return value;
 }
 
-template <typename T> void Cp15::write(CpuId id, uint32_t address, T value) {
-    writeImpl<T>(id, address, value);
-    if ((core.watchWrites & BIT(id)) && core.observingData)
+template <typename T> void Cp15::write(CpuId id, uint32_t address, T value, bool forceUser) {
+    core.arms[id].dataAccessFailed = false;
+    T busValue = (id != ARM9 && (core.arms[id].cpsr & BIT(9))) ? reverseBytes(value) : value;
+    try { writeImpl<T>(id, address, busValue, forceUser); }
+    catch (ArmMemoryFault& fault) { fault.write = true; throw; }
+    if ((core.watchWrites & BIT(id)) && core.observingData && !core.arms[id].dataAccessFailed)
         core.memoryAccess(id, id == ARM9 ? address & ~(sizeof(T) - 1) : address, sizeof(T), true, value);
 }
 
-template <typename T> void Cp15::writeImpl(CpuId id, uint32_t address, T value) {
-    if (id != ARM9 && (address & 0xFFF) + sizeof(T) > 0x1000) {
-        for (unsigned i = 0; i < sizeof(T); ++i) writeImpl<uint8_t>(id, address + i, value >> (8 * i));
+template <typename T> void Cp15::writeImpl(CpuId id, uint32_t address, T value, bool forceUser) {
+    const uint32_t faultAddress = modifiedAddress(id, address);
+    checkDataAlignment(id, address, sizeof(T), true);
+    if (id != ARM9 && (address & 0x3FF) + sizeof(T) > 0x400) {
+        for (unsigned i = 0; i < sizeof(T); ++i) writeImpl<uint8_t>(id, address + i, value >> (8 * i), forceUser);
         return;
     }
+    address = modifiedAddress(id, address);
+    uint32_t physicalAddress = address, domain = 0, attributes = 0x100;
+    uint32_t* memTag;
     // Get a pointer to mapped writable memory and adjust its tag to signal change
     uint8_t *data;
     if (id == ARM9) {
+        checkMpu9(address, true, false, forceUser);
         // Align the address and write to ARM9 memory with TCM
         address &= ~(sizeof(T) - 1);
+        physicalAddress = address;
         TcmMap &map = tcmMap[address >> 12];
         data = map.write;
-        (*map.memTag)++;
+        memTag = map.memTag;
     }
     else if (mmuEnables[id]) {
         // Write to ARM11 virtual memory, updating the cache if necessary
         MmuMap &map = mmuMaps[id][address >> 12];
-        if (map.tag != mmuTags[id]) updateEntry(id, address);
+        if (map.tag != mmuTags[id] || ((map.attributes & BIT(7)) && map.asid != uint8_t(contextIdRegs[id])))
+            updateEntry(id, address);
+        checkAccess(id, address, map, true, false, forceUser || (core.arms[id].cpsr & 31) == 0x10);
+        physicalAddress = map.addr | (address & 0xFFF);
+        domain = (map.attributes & 15) << 4;
+        attributes = memoryAttributes(id,map);
         if (!(data = map.write)) address = map.addr | (address & 0xFFF);
-        (*map.memTag)++;
+        memTag = map.memTag;
 
 #if LOG_LEVEL > 3
         // Catch writes to special memory used by the 3DS OS
@@ -228,8 +695,37 @@ template <typename T> void Cp15::writeImpl(CpuId id, uint32_t address, T value) 
         // Write to ARM11 physical memory
         MemMap &map = core.memory.memMap11[address >> 12];
         data = map.write;
-        map.tag++;
+        memTag = &map.tag;
+        attributes = defaultMemoryAttributes(id);
     }
+
+    if (id != ARM9 || !data)
+        if (uint32_t fault = core.memory.cpuBusFault(id, physicalAddress, sizeof(T), true, false))
+            if (dataBusFault(id,faultAddress,fault|domain,attributes,true)) return;
+
+    // Non-Shared reservations use only a local monitor. A coherent peer store
+    // invalidates the reserved aligned 32-byte line, not just the loaded bytes
+    // (DDI0360F 8.3; corrected SMP captures cases 42-44). Same-CPU STR retains
+    // its monitor. Noncacheable Shared still uses the existing logical external
+    // path; ARM9/device/external-monitor fidelity needs separate evidence.
+    if (id != ARM9) {
+        bool coherent = cachePolicy11(id, attributes) == 3;
+        for (int i = ARM11A; i < ARM9; ++i) {
+            auto &cpu = core.arms[i];
+            if (i == id || !cpu.exclusive || cpu.excPolicy == ExclusivePolicy::Local) continue;
+            uint64_t start = cpu.excAddress, size = cpu.excSize;
+            if (cpu.excPolicy == ExclusivePolicy::Coherent) {
+                if (!coherent || !smpEnabled(CpuId(i))) continue;
+                start &= ~UINT64_C(31); size = 32;
+            } else if (coherent || !(attributes & 0x100)) continue;
+            if (uint64_t(physicalAddress) < start + size && start < uint64_t(physicalAddress) + sizeof(T))
+                cpu.exclusive = false;
+        }
+    }
+    ++*memTag;
+
+    if (data && cacheDiagnostics && core.observingData)
+        diagnoseCpuAccess(id, address, sizeof(T), true);
 
     // Fall back to write handlers for special cases
     if (!data)
@@ -241,11 +737,23 @@ template <typename T> void Cp15::writeImpl(CpuId id, uint32_t address, T value) 
         data[i] = value >> (i << 3);
 }
 
+bool Cp15::coprocessorAllowed(CpuId id, unsigned number, bool user) const {
+    unsigned access = (coprocessorAccess[id] >> (number * 2)) & 3;
+    return access == 3 || (access == 1 && !user);
+}
+
 uint32_t Cp15::readReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp) {
     // Read a value from a CP15 register
     if (id != ARM9) { // ARM11
+        if (cn == 1 && cm == 0) cp &= 3; // Hardware aliases opc2 4-7.
         switch ((cn << 16) | (cm << 8) | cp) {
-            case 0x000000: return 0x410FB025; // Main ID
+            case 0x000002: case 0x000004: case 0x000006: case 0x000007:
+            case 0x000000: return 0x410FB025; // Main ID and hardware aliases
+            case 0x000003: return 0x00000800; // TLB type
+            case 0x000100: return 0x00000111; // Processor features 0
+            case 0x000101: return 0x00000001; // Processor features 1
+            case 0x000102: return 0x00000002; // Debug features
+            case 0x000103: case 0x000205: case 0x000206: case 0x000207: return 0;
             case 0x000001: return 0x1D152152; // Cache type
             case 0x000005: return id; // CPU ID
             case 0x000104: return 0x01100103; // Memory features 0
@@ -257,18 +765,42 @@ uint32_t Cp15::readReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp) {
             case 0x000202: return 0x11221011; // ISA features 2
             case 0x000203: return 0x01102131; // ISA features 3
             case 0x000204: return 0x00000141; // ISA features 4
+            case 0x010001: return auxiliaryRegs[id]; // Auxiliary control
+            case 0x010002: return coprocessorAccess[id]; // CPACR
             case 0x010000: return ctrlRegs[id]; // Control
             case 0x020000: return tlbBase0Regs[id]; // TLB base 0
             case 0x020001: return tlbBase1Regs[id]; // TLB base 1
             case 0x020002: return tlbCtrlRegs[id]; // TLB control
+            case 0x030000: return domainRegs[id];
+            case 0x050000: return dataFaultRegs[id];
+            case 0x050001: return instructionFaultRegs[id];
+            case 0x060000: return faultAddressRegs[id];
+            case 0x060001: return watchFaultAddressRegs[id];
             case 0x070400: return physAddrRegs[id]; // Physical address
+            case 0x090000: return dataCacheLockdown[id] | 0xFFFFFFF0;
+            case 0x0A0000: return lockdownRegs[id];
+            case 0x0A0200: return primaryRemap[id];
+            case 0x0A0201: return normalRemap[id];
+            case 0x0D0000: return fcseRegs[id]; // FCSE PID
+            case 0x0D0001: return contextIdRegs[id]; // Context ID / ASID
             case 0x0D0002: return threadIdRegs[id][0]; // Thread ID 0
             case 0x0D0003: return threadIdRegs[id][1]; // Thread ID 1
             case 0x0D0004: return threadIdRegs[id][2]; // Thread ID 2
         }
     }
     else { // ARM9
+        if (cn == 6 && cm < 8 && cp < 2) return mpuRegions[cm];
+        if (cn == 5 && cm == 0 && cp < 4) {
+            uint32_t value = mpuPermissions[cp & 1];
+            if (cp >= 2) return value;
+            uint32_t packed = 0;
+            for (unsigned n = 0; n < 8; ++n) packed |= ((value >> (n * 4)) & 3) << (n * 2);
+            return packed;
+        }
         switch ((cn << 16) | (cm << 8) | cp) {
+            case 0x020000: return mpuCacheable[0];
+            case 0x020001: return mpuCacheable[1];
+            case 0x030000: return mpuBufferable;
             case 0x000000: return 0x41059461; // Main ID
             case 0x000001: return 0x0F0D2112; // Cache type
             case 0x010000: return ctrlRegs[id]; // Control
@@ -277,52 +809,90 @@ uint32_t Cp15::readReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp) {
         }
     }
 
-    // Catch reads from unknown CP15 registers
-    if (id == ARM9)
-        LOG_WARN("Unknown ARM9 CP15 register read: C%d,C%d,%d\n", cn, cm, cp);
-    else
-        LOG_WARN("Unknown ARM11 core %d CP15 register read: C%d,C%d,%d\n", id, cn, cm, cp);
+    core.unknownRegister("CP15", id, (cn << 16) | (cm << 8) | cp, 4, false);
     return 0;
 }
 
 void Cp15::writeReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp, uint32_t value) {
     // Write a value to a CP15 register
+    if (cn == 7 && cacheMaintenance(id, cm, cp, value)) return;
     if (id != ARM9) { // ARM11
         switch ((cn << 16) | (cm << 8) | cp) {
+            // ACTLR stores prediction, cache policy, SMP and parity controls.
+            // Cache/coherency and prediction timing are not yet simulated.
+            case 0x010001: auxiliaryRegs[id] = value & 0x7F; return;
+            case 0x010002: coprocessorAccess[id] = value & 0x00F00000; return;
+            case 0x090000: dataCacheLockdown[id] = value & 0xF; return;
+            case 0x0A0000: lockdownRegs[id] = value & 0x1C000001; return;
+            case 0x0A0200:
+                primaryRemap[id] = value & 0x000FCFFF;
+                // Reserved type 3 reads as zero in the all-ones hardware probe.
+                for (unsigned shift = 0; shift < 16; shift += 2)
+                    if (((primaryRemap[id] >> shift) & 3) == 3) primaryRemap[id] &= ~(3U << shift);
+                return;
+            case 0x0A0201: normalRemap[id] = value & 0xCFFFCFFF; return;
             case 0x010000: return writeCtrl11(id, value); // Control
             case 0x020000: return writeTlbBase0(id, value); // TLB base 0
             case 0x020001: return writeTlbBase1(id, value); // TLB base 1
             case 0x020002: return writeTlbCtrl(id, value); // TLB control
+            case 0x030000: domainRegs[id] = value; core.arms[id].invalidatePc(); return;
+            case 0x050000: dataFaultRegs[id] = value & 0x1CFF; return;
+            case 0x050001: instructionFaultRegs[id] = value & 0x100F; return;
+            case 0x060000: faultAddressRegs[id] = value; return;
+            case 0x060001: watchFaultAddressRegs[id] = value; return;
             case 0x070004: return writeWfi(id, value); // Wait for interrupt
             case 0x070501: return; // Invalidate i-cache line (stub)
             case 0x070601: return; // Invalidate d-cache line (stub)
-            case 0x070800: return writeAddrTrans(id, value); // Privileged read address translation
-            case 0x070801: return writeAddrTrans(id, value); // Privileged write address translation
-            case 0x070802: return writeAddrTrans(id, value); // User read address translation
-            case 0x070803: return writeAddrTrans(id, value); // User write address translation
+            case 0x070800: return writeAddrTrans(id, value, 0); // Privileged read address translation
+            case 0x070801: return writeAddrTrans(id, value, 1); // Privileged write address translation
+            case 0x070802: return writeAddrTrans(id, value, 2); // User read address translation
+            case 0x070803: return writeAddrTrans(id, value, 3); // User write address translation
             case 0x070A01: return; // Clean d-cache line (stub)
-            case 0x070A04: return; // Data sync barrier (stub)
+            case 0x070504: core.arms[id].invalidatePc(); return; // Prefetch flush / IMB
+            case 0x070A04: // Drain buffered external errors at the next instruction boundary.
+                if (core.arms[id].executingInstruction) core.arms[id].abortDelay = 0;
+                return;
             case 0x070A05: return; // Data memory barrier (stub)
             case 0x070E01: return; // Clean+invalidate d-cache line (stub)
             case 0x080500: return mmuInvalidate(id); // Invalidate i-TLB (stub)
-            case 0x080501: return mmuInvalidate(id); // Invalidate i-TLB by MVA+ASID (stub)
-            case 0x080502: return mmuInvalidate(id); // Invalidate i-TLB by ASID (stub)
-            case 0x080503: return mmuInvalidate(id); // Invalidate i-TLB by MVA (stub)
+            case 0x080501: return invalidateMva(id, value, false); // Invalidate i-TLB by MVA+ASID (stub)
+            case 0x080502: return invalidateAsid(id, uint8_t(value)); // Invalidate i-TLB by ASID (stub)
+            case 0x080503: return invalidateMva(id, value, true); // Invalidate i-TLB by MVA (stub)
             case 0x080600: return mmuInvalidate(id); // Invalidate d-TLB (stub)
-            case 0x080601: return mmuInvalidate(id); // Invalidate d-TLB by MVA+ASID (stub)
-            case 0x080602: return mmuInvalidate(id); // Invalidate d-TLB by ASID (stub)
-            case 0x080603: return mmuInvalidate(id); // Invalidate d-TLB by MVA (stub)
+            case 0x080601: return invalidateMva(id, value, false); // Invalidate d-TLB by MVA+ASID (stub)
+            case 0x080602: return invalidateAsid(id, uint8_t(value)); // Invalidate d-TLB by ASID (stub)
+            case 0x080603: return invalidateMva(id, value, true); // Invalidate d-TLB by MVA (stub)
             case 0x080700: return mmuInvalidate(id); // Invalidate TLB (stub)
-            case 0x080701: return mmuInvalidate(id); // Invalidate TLB by MVA+ASID (stub)
-            case 0x080702: return mmuInvalidate(id); // Invalidate TLB by ASID (stub)
-            case 0x080703: return mmuInvalidate(id); // Invalidate TLB by MVA (stub)
+            case 0x080701: return invalidateMva(id, value, false); // Invalidate TLB by MVA+ASID (stub)
+            case 0x080702: return invalidateAsid(id, uint8_t(value)); // Invalidate TLB by ASID (stub)
+            case 0x080703: return invalidateMva(id, value, true); // Invalidate TLB by MVA (stub)
+            case 0x0D0000: fcseRegs[id] = value & 0xFE000000; core.arms[id].invalidatePc(); return;
+            case 0x0D0001: contextIdRegs[id] = value; core.arms[id].invalidatePc(); return;
             case 0x0D0002: return writeThreadId(id, 0, value); // Thread ID 0
             case 0x0D0003: return writeThreadId(id, 1, value); // Thread ID 1
             case 0x0D0004: return writeThreadId(id, 2, value); // Thread ID 2
         }
     }
     else { // ARM9
+        if (cn == 6 && cm < 8 && cp == 0) {
+            mpuRegions[cm] = value & 0xFFFFF03F;
+            core.arms[id].invalidatePc();
+            return;
+        }
+        if (cn == 5 && cm == 0 && cp < 4) {
+            uint32_t expanded = value;
+            if (cp < 2) {
+                expanded = 0;
+                for (unsigned n = 0; n < 8; ++n) expanded |= ((value >> (n * 2)) & 3) << (n * 4);
+            }
+            mpuPermissions[cp & 1] = expanded;
+            core.arms[id].invalidatePc();
+            return;
+        }
         switch ((cn << 16) | (cm << 8) | cp) {
+            case 0x020000: mpuCacheable[0] = value; return;
+            case 0x020001: mpuCacheable[1] = value; return;
+            case 0x030000: mpuBufferable = value; return;
             case 0x010000: return writeCtrl9(id, value); // Control
             case 0x070004: return writeWfi(id, value); // Wait for interrupt
             case 0x070501: return; // Invalidate i-cache line (stub)
@@ -336,17 +906,83 @@ void Cp15::writeReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp, uint32_t value
         }
     }
 
-    // Catch writes to unknown CP15 registers
-    if (id == ARM9)
-        LOG_WARN("Unknown ARM9 CP15 register write: C%d,C%d,%d\n", cn, cm, cp);
-    else
-        LOG_WARN("Unknown ARM11 core %d CP15 register write: C%d,C%d,%d\n", id, cn, cm, cp);
+    core.unknownRegister("CP15", id, (cn << 16) | (cm << 8) | cp, 4, true, value);
+
+}
+
+uint32_t Cp15::exclusiveAddress(CpuId id, uint32_t address, bool write, ExclusivePolicy *policy) {
+    // Tags identify physical ranges, including across different virtual aliases.
+    // STREX checks translation/write permission even with an open monitor. This
+    // probe never reads target memory or changes cache tags/data watchpoints.
+    if (!mmuEnables[id]) {
+        if (policy) *policy = defaultMemoryAttributes(id) & 0x100 ? ExclusivePolicy::External : ExclusivePolicy::Local;
+        return address;
+    }
+    address = modifiedAddress(id, address);
+    try {
+        MmuMap &map = mmuMaps[id][address >> 12];
+        if (map.tag != mmuTags[id] || ((map.attributes & BIT(7)) && map.asid != uint8_t(contextIdRegs[id])))
+            updateEntry(id, address);
+        checkAccess(id, address, map, write, false, (core.arms[id].cpsr & 31) == 0x10);
+        if (policy) {
+            uint32_t attributes = memoryAttributes(id, map);
+            *policy = !(attributes & 0x100) ? ExclusivePolicy::Local :
+                cachePolicy11(id, attributes) == 3 ? ExclusivePolicy::Coherent : ExclusivePolicy::External;
+        }
+        return map.addr | (address & 0xFFF);
+    } catch (ArmMemoryFault& fault) { fault.write = write; throw; }
+}
+
+uint32_t Cp15::defaultMemoryAttributes(CpuId id) const {
+    if (!(ctrlRegs[id] & BIT(28))) return 0x100;
+    // DDI0360F Table 3-39: MMU-off data defaults to shared Strongly Ordered,
+    // even with C set. TRE may remap that default through PRRR/NMRR slot zero.
+    MmuMap mapping = {};
+    mapping.descriptor = BIT(16);
+    mapping.attributes = BIT(6);
+    return memoryAttributes(id, mapping);
+}
+
+void Cp15::checkDataAlignment(CpuId id, uint32_t address, unsigned size, bool write) {
+    if (id == ARM9 || !(address & (size - 1))) return;
+    uint32_t modified = modifiedAddress(id, address);
+    // Strict alignment precedes translation. With U=1,A=0 the memory type is
+    // needed, so resolve it before checking access permissions or splitting a
+    // boundary-crossing operation into byte accesses.
+    if (ctrlRegs[id] & BIT(1)) throw ArmMemoryFault(modified, 1, write);
+    if (!(ctrlRegs[id] & BIT(22))) return;
+    uint32_t attributes;
+    if (mmuEnables[id]) {
+        MmuMap &map = mmuMaps[id][modified >> 12];
+        if (map.tag != mmuTags[id] || ((map.attributes & BIT(7)) && map.asid != uint8_t(contextIdRegs[id])))
+            updateEntry(id, modified);
+        attributes = memoryAttributes(id, map);
+    } else attributes = defaultMemoryAttributes(id);
+    if (!(attributes & 0x80)) throw ArmMemoryFault(modified, 1, write);
+}
+
+void Cp15::checkNaturalAlignment(CpuId id, uint32_t address, unsigned size, bool write) {
+    // Multi-word and synchronization accesses require alignment when either A or U
+    // is set. Unlike LDRD/STRD, doubleword exclusives always require eight bytes.
+    if (id != ARM9 && (ctrlRegs[id] & (BIT(1) | BIT(22))) && (address & (size - 1)))
+        throw ArmMemoryFault(modifiedAddress(id, address), 1, write);
+}
+
+void Cp15::checkDoubleAlignment(CpuId id, uint32_t address, bool write) {
+    if (id == ARM9) return;
+    // ARM11 TRM 4.2: U=1 requires word alignment; U=0,A=1 requires
+    // doubleword alignment. Validate the whole operation before either word.
+    uint32_t control = ctrlRegs[id];
+    unsigned mask = (control & BIT(22)) ? 3 : 7;
+    if ((control & (BIT(1) | BIT(22))) && (address & mask))
+        throw ArmMemoryFault(modifiedAddress(id, address), 1, write);
 }
 
 void Cp15::writeCtrl11(CpuId id, uint32_t value) {
     // Set writable control bits on the ARM11
     ctrlRegs[id] = (ctrlRegs[id] & ~0x32C0BB07) | (value & 0x32C0BB07);
     mmuEnables[id] = (ctrlRegs[id] & BIT(0));
+    core.arms[id].invalidatePc();
     exceptAddrs[id] = (ctrlRegs[id] & BIT(13)) ? 0xFFFF0000 : 0x00000000;
 }
 
@@ -368,38 +1004,89 @@ void Cp15::writeTlbBase0(CpuId id, uint32_t value) {
     // Set a core's translation table base 0 register
     tlbBase0Regs[id] = value;
     LOG_INFO("Changing ARM11 core %d translation table base 0 to 0x%X\n", id, tlbBase0Regs[id] & 0xFFFFFF80);
-    mmuInvalidate(id);
+    // Table selection changes affect future walks, not existing TLB entries.
 }
 
 void Cp15::writeTlbBase1(CpuId id, uint32_t value) {
     // Set a core's translation table base 1 register
-    tlbBase1Regs[id] = value;
+    tlbBase1Regs[id] = value & 0xFFFFC01A;
     LOG_INFO("Changing ARM11 core %d translation table base 1 to 0x%X\n", id, tlbBase1Regs[id] & 0xFFFFC000);
-    mmuInvalidate(id);
+    // Table selection changes affect future walks, not existing TLB entries.
 }
 
 void Cp15::writeTlbCtrl(CpuId id, uint32_t value) {
     // Set a core's translation table control register
     tlbCtrlRegs[id] = value & 0x7;
     LOG_INFO("Changing ARM11 core %d translation table control to %d\n", id, tlbCtrlRegs[id]);
-    mmuInvalidate(id);
+    // Table selection changes affect future walks, not existing TLB entries.
 }
 
-void Cp15::writeAddrTrans(CpuId id, uint32_t value) {
-    // Translate a virtual address and store it in the physical address register
-    // TODO: handle read/write and privileged/user variants
-    physAddrRegs[id] = mmuTranslate(id, value);
+uint32_t Cp15::memoryAttributes(CpuId id, const MmuMap &mapping) const {
+    bool page = mapping.attributes & BIT(4), large = mapping.attributes & BIT(5);
+    bool extended = mapping.attributes & BIT(6);
+    uint32_t descriptor = mapping.descriptor;
+    unsigned tex = (!page || large) ? (descriptor >> 12) & 7 :
+        extended ? (descriptor >> 6) & 7 : 0;
+    unsigned cb = (descriptor >> 2) & 3;
+    unsigned shared = extended && (descriptor & (page ? BIT(10) : BIT(16))) ? 0x100 : 0;
+    unsigned attributes = 0;
+    // DDI0360F Tables 5-3/5-4 and 3-32. PAR reports the descriptor's
+    // policy, including WT, even though L1 treats WT as noncacheable.
+    if (tex >= 4) attributes = 0x80 | shared | (cb << 4) | ((tex & 3) << 2);
+    else if (tex == 0) {
+        const unsigned policies[] = {0x100, 0x140, 0xA8, 0xBC};
+        attributes = policies[cb] | (cb >= 2 ? shared : 0);
+    } else if (tex == 1 && (cb == 0 || cb == 3))
+        attributes = (cb ? 0x94 : 0x80) | shared;
+    else if (tex == 2 && cb == 0) attributes = 0x40;
+    if (ctrlRegs[id] & BIT(28)) {
+        unsigned index = ((tex & 1) << 2) | cb;
+        unsigned type = (primaryRemap[id] >> (index * 2)) & 3;
+        unsigned s = shared ? 1 : 0;
+        if (index == 6) attributes = 0; // Reserved remapping slot.
+        else if (type == 0) attributes = 0x100;
+        else if (type == 1) attributes = 0x40 | (((primaryRemap[id] >> (16 + s)) & 1) << 8);
+        else if (type == 2) attributes = 0x80 | (((primaryRemap[id] >> (18 + s)) & 1) << 8) |
+            (((normalRemap[id] >> (index * 2)) & 3) << 4) |
+            (((normalRemap[id] >> (16 + index * 2)) & 3) << 2);
+        else attributes = 0;
+    }
+    return attributes;
+}
+
+void Cp15::writeAddrTrans(CpuId id, uint32_t value, uint8_t access) {
+    // Address-translation operations take a VA, before FCSE modification.
+    value = modifiedAddress(id, value);
+    try {
+        MmuMap mapping = {};
+        uint32_t physical;
+        if (mmuEnables[id]) {
+            MmuMap &cached = mmuMaps[id][value >> 12];
+            if (cached.tag != mmuTags[id] || ((cached.attributes & BIT(7)) &&
+                cached.asid != uint8_t(contextIdRegs[id]))) updateEntry(id, value);
+            mapping = cached;
+            physical = cached.addr | (value & 0xFFF);
+        } else physical = mmuTranslate(id, value, &mapping);
+        checkAccess(id, value, mapping, access & 1, false, access & 2);
+        // Reserved TEX/C/B combinations retain a deterministic zero encoding.
+        physAddrRegs[id] = (physical & ~0xFFFU) | memoryAttributes(id, mapping);
+    }
+    catch (const ArmMemoryFault& fault) {
+        // PAR.F and FS report translation failures without taking an exception.
+        physAddrRegs[id] = 1 | ((fault.status & 15) << 1) | ((fault.status & BIT(10)) >> 5);
+    }
 }
 
 void Cp15::writeThreadId(CpuId id, int i, uint32_t value) {
     // Set one of a core's thread ID registers
-    // TODO: enforce access permissions
+    // Guest instruction permissions are checked by the coprocessor dispatcher.
     threadIdRegs[id][i] = value;
 }
 
 void Cp15::writeWfi(CpuId id, uint32_t value) {
     // Halt the CPU
-    core.interrupts.halt(id);
+    auto& cpu = core.arms[id];
+    if (!cpu.pendingAbort || cpu.abortDelay || (cpu.cpsr & BIT(8))) core.interrupts.halt(id);
 }
 
 void Cp15::writeDtcm(CpuId id, uint32_t value) {

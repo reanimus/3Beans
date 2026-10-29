@@ -31,7 +31,7 @@ void SdMmc::reset() {
     // Reset relevant state for a system reboot
     memset(sdResponse, 0, sizeof(sdResponse));
     dataFifo16 = {}, dataFifo32 = {};
-    cardStatus = blockLen = 0;
+    cards[0] = cards[1] = Card();
     curAddress = curBlock = 0;
     sdCmd = sdCmdParam = 0;
     sdData16Blkcnt = sdIrqMask = 0;
@@ -39,51 +39,241 @@ void SdMmc::reset() {
     sdData32Irq = sdData32Blklen = sdData32Fifo = 0;
     opCond = 0x80000000;
     sdPortSelect = 0x200;
-    sdIrqStatus = 0xA0;
+    sdIrqStatus = 0; // Slot pins are merged in readIrqStatus
     sdDataCtl = 0x1010;
+}
+
+SdMmc::Card& SdMmc::card(int port) { return core.sdMmcs[0].cards[port]; }
+SdMmc::Card& SdMmc::card() { return card(sdPortSelect & 1); }
+
+bool SdMmc::isCardInserted() const { return core.sdMmcs[0].sdInserted; }
+bool SdMmc::isCardWriteProtected() const { return core.sdMmcs[0].sdWriteProtected; }
+
+uint32_t SdMmc::readIrqStatus() const {
+    // These pins describe the external SD slot, even when NAND is selected.
+    // The mechanical lock tab is a host input, not a card-internal lock.
+    return sdIrqStatus | (cardDetected ? BIT(5) : 0) |
+        (isCardInserted() && !isCardWriteProtected() ? BIT(7) : 0);
+}
+
+void SdMmc::startCardDetection() {
+    if (!isCardInserted() || cardDetected || !(sdSoftReset & 1)) return;
+    core.cancel(Task(SDMMC0_CARD_DETECT + id));
+    unsigned count = sdOption & 15;
+    // HCLK = master/4. The default count 14 qualifies an insertion in ~250ms.
+    uint64_t delay = uint64_t(count == 15 ? 256 : 1024U << count) * 4;
+    core.schedule(Task(SDMMC0_CARD_DETECT + id), delay);
+}
+
+void SdMmc::detectCard() {
+    if (!isCardInserted() || cardDetected || !(sdSoftReset & 1)) return;
+    cardDetected = true;
+    sendInterrupt(4);
+}
+
+void SdMmc::setCardState(bool inserted, bool writeProtected) {
+    auto& owner = core.sdMmcs[0];
+    if (inserted && !owner.sd) throw std::runtime_error("Cannot insert SD card without an open SD image");
+    owner.sdWriteProtected = writeProtected;
+    if (owner.sdInserted == inserted) return; // A lock-tab change is not a card edge.
+    owner.sdInserted = inserted;
+    owner.cards[0] = Card(); // Removing power resets this physical card's protocol state.
+    for (int i = 0; i < 2; ++i) {
+        auto& controller = core.sdMmcs[i];
+        core.cancel(Task(SDMMC0_CARD_DETECT + i));
+        if (inserted) controller.startCardDetection();
+        else {
+            if (controller.transferActive && controller.transferPort == 0) controller.abortTransfer();
+            bool wasDetected = controller.cardDetected;
+            controller.cardDetected = false;
+            if (wasDetected && (controller.sdSoftReset & 1)) controller.sendInterrupt(3);
+        }
+    }
+}
+
+static uint64_t legacyCapacity(uint64_t bytes, unsigned& length, unsigned& mult) {
+    bytes = std::max<uint64_t>(2048, std::min<uint64_t>(bytes, UINT64_C(0x80000000)));
+    length = 9; mult = 0;
+    while ((bytes >> (length + mult + 2)) > 4096) {
+        if (mult < 7) ++mult;
+        else ++length;
+    }
+    return (bytes >> (length + mult + 2)) << (length + mult + 2);
+}
+
+uint64_t SdMmc::capacity(int port) const {
+    uint64_t bytes = port ? nandSize : sdSize;
+    if (!port && bytes > UINT64_C(0x80000000))
+        return std::min<uint64_t>(bytes >> 19, UINT64_C(1) << 22) << 19;
+    unsigned length, mult;
+    // Never expose an image tail beyond the geometry reported in CSD, or
+    // extend tiny synthetic images to the minimum encodable 2 KiB capacity.
+    return std::min(bytes, legacyCapacity(bytes, length, mult));
+}
+
+void SdMmc::pushCardStatus(uint32_t errors) {
+    card().status |= errors & 0xE0000000U;
+    pushResponse(card().status | errors);
+    // Clear when the card reports status, even if the host did not capture
+    // its R1. These are independent of sticky controller IRQ/error bits.
+    card().status &= ~0xE0000000U;
+}
+
+uint32_t SdMmc::transferError(uint64_t address, uint32_t length, int port, bool hc, bool write) const {
+    uint64_t offset = hc ? address << 9 : address, size = capacity(port);
+    uint32_t errors = offset >= size || length > size - offset ? BIT(31) : 0;
+    // SD 2.00 4.3.4: a first misaligned write is rejected in TRAN state.
+    // Read misalignment is handled separately, per Table 4-2.
+    if (!port && !hc && write && (offset % 512) + length > 512) errors |= BIT(30);
+    return errors;
+}
+
+void SdMmc::dataError(uint32_t errors, bool crc) {
+    card(transferPort).status |= errors;
+    bool write = transferWrite;
+    abortTransfer(); // Keep the card in DATA/RCV until a stop command.
+    sdErrDetail |= BIT(crc ? 10 : write ? 21 : 20);
+    sendInterrupt(crc ? 17 : 19);
 }
 
 bool SdMmc::init(SdMmc &other) {
     // Try to open an SD image to share between ports
-    other.sd = sd = fopen(core.bootConfig.sd.c_str(), "rb+");
+    other.sd = sd = fopen(core.bootConfig.sd.c_str(), core.bootConfig.storage ? "rb" : "rb+");
     other.id = 1;
 
-    // Check the SD's capacity so cards over 2GB can be handled differently
-    if (sd) {
-        fseek(sd, 0, SEEK_END);
-        other.sdhc = sdhc = (ftell(sd) > 0x40000000);
-        LOG_INFO("SD card is being treated as %s-capacity\n", sdhc ? "high" : "standard");
-    }
+    auto imageSize = [](FILE* file) -> uint64_t {
+        if (!file) return 0;
+#ifdef WINDOWS
+        if (_fseeki64(file, 0, SEEK_END)) return 0;
+        int64_t size = _ftelli64(file);
+#else
+        if (fseeko(file, 0, SEEK_END)) return 0;
+        int64_t size = ftello(file);
+#endif
+        return size < 0 ? 0 : uint64_t(size);
+    };
+    other.sdSize = sdSize = imageSize(sd);
+    // Configured images begin as already inserted, qualified cards. Runtime
+    // insertions use the controller's detect counter; missing images are absent.
+    sdInserted = cardDetected = other.cardDetected = sd && core.bootConfig.sdInserted;
+    sdWriteProtected = core.bootConfig.sdWriteProtected;
 
     // Try to open a GM9 NAND dump and load CID and OTP data
-    if (!(other.nand = nand = fopen(core.bootConfig.nand.c_str(), "rb+"))) return false;
-    fseek(nand, 0xC00, SEEK_SET);
-    fread(mmcCid, sizeof(uint32_t), 4, nand);
+    if (!(other.nand = nand = fopen(core.bootConfig.nand.c_str(), core.bootConfig.storage ? "rb" : "rb+"))) return false;
+    other.nandSize = nandSize = imageSize(nand);
+    auto readNand = [&](uint64_t offset, void* data, size_t size) {
+        if (core.bootConfig.storage) core.bootConfig.storage->read(core.bootConfig.nand, nand, offset, data, size);
+        else StorageOverlay::readBase(nand, offset, data, size);
+    };
+    readNand(0xC00, mmcCid, sizeof(mmcCid));
     memcpy(other.mmcCid, mmcCid, sizeof(mmcCid));
-    fseek(nand, 0xE00, SEEK_SET);
-    core.memory.loadOtp(nand);
+    uint32_t otp[0x40];
+    readNand(0xE00, otp, sizeof(otp));
+    core.memory.loadOtp(otp);
 
     // Determine if this is a new 3DS NAND by checking for data in sector 0x96
     uint32_t sect96[8];
-    fseek(nand, 0x12C00, SEEK_SET);
-    fread(sect96, sizeof(uint32_t), 8, nand);
+    readNand(0x12C00, sect96, sizeof(sect96));
     for (int i = 0; i < 8; i++)
         if (sect96[i] != 0 && sect96[i] != -1) return true;
     return false;
 }
 
 void SdMmc::sendInterrupt(int bit) {
+    bool active = statusIrqActive();
     // Set the interrupt's request bit
     sdIrqStatus |= BIT(bit);
 
     // Send an interrupt to the ARM9 if the new bit is unmasked
-    if (~sdIrqMask & BIT(bit))
+    if (!active && statusIrqActive())
         core.interrupts.sendInterrupt(ARM9, 16 + (id << 1));
 }
 
+void SdMmc::abortTransfer() {
+    core.cancel(Task(SDMMC0_READ_BLOCK + id));
+    core.cancel(Task(SDMMC0_WRITE_BLOCK + id));
+    core.ndma.clearDrq(0x6 + id);
+    curBlock = 0;
+    transferActive = false;
+}
+
+void SdMmc::clearFifos() {
+    dataFifo16 = {};
+    dataFifo32 = {};
+    sdData32Irq &= ~(BIT(8) | BIT(9));
+}
+
+void SdMmc::prepareRead() {
+    abortTransfer();
+    clearFifos();
+    fifoReadData = transferActive = true;
+    transferPort = sdPortSelect & 1;
+    transferHc = card().highCapacity;
+    transferLength = transferHc ? 512 : card().blockLength;
+    transferWrite = false;
+    firstReadBlock = true;
+}
+
+void SdMmc::prepareWrite() {
+    // A preceding read must not become the payload of a new write. Preserve
+    // host write data prefetched into the FIFO before CMD24/CMD25.
+    if (fifoReadData) clearFifos();
+    fifoReadData = false;
+}
+
+void SdMmc::writeClockCtl(uint16_t mask, uint16_t value) {
+    mask &= 0x7FF;
+    sdClockCtl = (sdClockCtl & ~mask) | (value & mask);
+    if (!(sdSoftReset & 1)) sdClockCtl &= ~0x500;
+}
+
+void SdMmc::writeOption(uint16_t mask, uint16_t value) {
+    uint16_t previous = sdOption;
+    mask &= 0x81FF;
+    sdOption = (sdOption & ~mask) | (value & mask);
+    if (!(sdSoftReset & 1)) sdOption = 0x40EE;
+    if ((previous ^ sdOption) & 15) startCardDetection();
+}
+
+void SdMmc::writeStopAction(uint16_t mask, uint16_t value) {
+    mask &= 0x101;
+    sdStopAction = (sdStopAction & ~mask) | (value & mask);
+    if (!(sdSoftReset & 1)) sdStopAction = 0;
+    else if (value & mask & 1) {
+        int port = transferActive ? transferPort : sdPortSelect & 1;
+        abortTransfer();
+        card(port).status = (card(port).status & ~0x1E00) | (4 << 9) | BIT(8);
+    }
+}
+
+void SdMmc::writeSoftReset(uint16_t mask, uint16_t value) {
+    bool enabled = sdSoftReset & 1;
+    sdSoftReset = 6 | (((sdSoftReset & ~mask) | (value & mask)) & 1);
+    if (sdSoftReset & 1) {
+        if (!enabled) startCardDetection();
+        return;
+    }
+    core.cancel(Task(SDMMC0_CARD_DETECT + id));
+    abortTransfer();
+    sdStopAction = 0;
+    memset(sdResponse, 0, sizeof(sdResponse));
+    sdIrqStatus = 0; // Physical status inputs survive host reset.
+    sdErrDetail = BIT(13);
+    sdClockCtl &= ~0x500;
+    sdOption = 0x40EE;
+    // Host reset does not reset the card's negotiated addressing or erase FIFO
+    // contents. The queue model cannot reproduce hardware's FIFO pointer rewind.
+}
+
 void SdMmc::startWrite() {
+    prepareWrite();
+    transferActive = true;
+    transferPort = sdPortSelect & 1;
+    transferHc = card().highCapacity;
+    transferLength = transferHc ? 512 : card().blockLength;
+    transferWrite = true;
     // Change to write state and trigger an initial DRQ
-    cardStatus = (cardStatus & ~0x1E00) | (0x6 << 9);
+    card().status = (card().status & ~0x1E00) | (0x6 << 9);
     core.ndma.setDrq(0x6 + id);
 
     // Write a block right away if the FIFO is full, or trigger a FIFO empty interrupt
@@ -101,7 +291,7 @@ void SdMmc::startWrite() {
     }
 }
 
-uint32_t SdMmc::popFifo() {
+uint32_t SdMmc::popFifo(unsigned bytes) {
     // Handle 32-bit FIFO mode
     if (sdDataCtl & BIT(1)) {
         // Pop a value from the 32-bit FIFO and check if empty
@@ -115,7 +305,6 @@ uint32_t SdMmc::popFifo() {
         sdData32Irq &= ~BIT(9); // Empty
         if (sdData32Irq & BIT(12))
             core.interrupts.sendInterrupt(ARM9, 16 + (id << 1));
-        curBlock--;
         return value;
     }
 
@@ -123,7 +312,7 @@ uint32_t SdMmc::popFifo() {
     if (dataFifo16.empty()) return 0;
     uint32_t value = dataFifo16.front();
     dataFifo16.pop();
-    if (!dataFifo16.empty()) {
+    if (bytes > 2 && !dataFifo16.empty()) {
         value |= dataFifo16.front() << 16;
         dataFifo16.pop();
     }
@@ -131,11 +320,10 @@ uint32_t SdMmc::popFifo() {
 
     // Trigger a 16-bit FIFO empty interrupt and finish a block
     sendInterrupt(25);
-    curBlock--;
     return value;
 }
 
-void SdMmc::pushFifo(uint32_t value) {
+void SdMmc::pushFifo(uint32_t value, unsigned bytes) {
     // Handle 32-bit FIFO mode
     if (sdDataCtl & BIT(1)) {
         // Push a value to the 32-bit FIFO and check if full
@@ -149,7 +337,6 @@ void SdMmc::pushFifo(uint32_t value) {
         sdData32Irq |= BIT(8);
         if (sdData32Irq & BIT(11))
             core.interrupts.sendInterrupt(ARM9, 16 + (id << 1));
-        curBlock--;
         return;
     }
 
@@ -157,15 +344,15 @@ void SdMmc::pushFifo(uint32_t value) {
     uint32_t size = (dataFifo16.size() << 1);
     if (size >= 0x200) return;
     dataFifo16.push(value);
-    dataFifo16.push(value >> 16);
-    if (size + 4 < sdData16Blklen) return;
+    if (bytes > 2) dataFifo16.push(value >> 16);
+    if (size + (bytes > 2 ? 4 : 2) < sdData16Blklen) return;
 
     // Trigger a 16-bit FIFO full interrupt and finish a block
     sendInterrupt(24);
-    curBlock--;
 }
 
 void SdMmc::pushResponse(uint32_t value) {
+    if (responseType == 3) return; // Host requested no response.
     // Push a value to the response registers, shifting old data over
     sdResponse[3] = sdResponse[2];
     sdResponse[2] = sdResponse[1];
@@ -173,70 +360,124 @@ void SdMmc::pushResponse(uint32_t value) {
     sdResponse[0] = value;
 }
 
+void SdMmc::pushLongResponse(const uint32_t words[4]) {
+    // Native CID/CSD words are little-word order. TMIO exposes bits 127:8;
+    // the controller removes the CRC/end byte from its R2 response registers.
+    for (int i = 3; i >= 0; --i)
+        pushResponse((words[i] >> 8) | (i == 3 ? 0 : words[i + 1] << 24));
+}
+
 void SdMmc::readBlock() {
-    // Check for high capacity and hardcode the block length if so
-    bool hc = (~sdPortSelect & sdhc);
-    uint32_t len = (hc ? 0x80 : blockLen);
-
-    // Read a block of data from the SD or MMC if present, in 512- or 1-byte units
-    uint32_t data[0x80];
-    if (FILE *src = (sdPortSelect & BIT(0)) ? nand : sd) {
-        fseek(src, hc ? (int64_t(curAddress) << 9) : curAddress, SEEK_SET);
-        fread(data, sizeof(uint32_t), len, src);
+    if (!transferActive || !(sdSoftReset & 1)) return;
+    uint32_t len = transferLength;
+    uint64_t offset = transferHc ? curAddress << 9 : curAddress;
+    uint32_t errors = transferError(curAddress, len, transferPort, transferHc, false);
+    bool misaligned = !transferPort && !transferHc && (offset % 512) + len > 512;
+    if (misaligned && !firstReadBlock) errors |= BIT(30);
+    if (errors) {
+        card(transferPort).status = (card(transferPort).status & ~0x1E00) | (5 << 9);
+        return dataError(errors);
     }
-    else {
-        memset(data, 0, sizeof(data));
+    // Table 4-2 permits a first partial read at any byte address. On a
+    // boundary crossing only the prefix is valid; this profile supplies zero
+    // invalid bytes and a bad data CRC, with ADDRESS_ERROR in the next R1.
+    unsigned valid = misaligned ? 512 - (offset % 512) : len;
+    uint8_t data[512] = {};
+    if (FILE *src = transferPort ? nand : sd) {
+        if (core.bootConfig.storage)
+            core.bootConfig.storage->read(transferPort ? core.bootConfig.nand : core.bootConfig.sd,
+                src, offset, data, valid);
+        else StorageOverlay::readBase(src, offset, data, valid);
     }
 
-    // Push the data to a FIFO
-    LOG_INFO("Reading %s block from 0x%X with size 0x%X\n",
-        (sdPortSelect & BIT(0)) ? "MMC" : "SD", curAddress, len << 2);
-    for (int i = 0; i < len; i++) pushFifo(data[i]);
-
-    // Change to read or idle state based on blocks left and trigger a DRQ
-    cardStatus = (cardStatus & ~0x1E00) | ((curBlock ? 0x5 : 0x4) << 9);
-    curAddress += hc ? 1 : (len << 2);
+    for (unsigned i = 0; i < len; i += 4) {
+        uint32_t value = 0;
+        unsigned count = std::min(4U, len - i);
+        for (unsigned b = 0; b < count; ++b) value |= uint32_t(data[i+b]) << (b*8);
+        pushFifo(value, count);
+    }
+    --curBlock;
+    firstReadBlock = false;
+    curAddress += transferHc ? 1 : len;
+    card(transferPort).status = (card(transferPort).status & ~0x1E00) | ((curBlock || misaligned ? 5 : 4) << 9);
+    if (misaligned) dataError(BIT(30), true);
     core.ndma.setDrq(0x6 + id);
 }
 
 void SdMmc::writeBlock() {
-    // Check for high capacity and hardcode the block length if so
-    bool hc = (~sdPortSelect & sdhc);
-    uint32_t len = (hc ? 0x80 : blockLen);
+    if (!transferActive || !(sdSoftReset & 1)) return;
+    uint32_t len = transferLength;
+    uint32_t errors = transferError(curAddress, len, transferPort, transferHc, true);
+    if (errors) return dataError(errors);
 
-    // Pop a block of data from a FIFO
-    uint32_t data[0x80];
-    LOG_INFO("Writing %s block to 0x%X with size 0x%X\n",
-        (sdPortSelect & BIT(0)) ? "MMC" : "SD", curAddress, len << 2);
-    for (int i = 0; i < len; i++) data[i] = popFifo();
-
-    // Write the data to the SD or MMC if present, in 512- or 1-byte units
-    if (FILE *dst = (sdPortSelect & BIT(0)) ? nand : sd) {
-        fseek(dst, hc ? (int64_t(curAddress) << 9) : curAddress, SEEK_SET);
-        fwrite(data, sizeof(uint32_t), len, dst);
+    uint8_t data[512];
+    for (unsigned i = 0; i < len; i += 4) {
+        uint32_t value = popFifo(std::min(4U, len - i));
+        for (unsigned b = 0; b < std::min(4U, len - i); ++b) data[i+b] = value >> (b*8);
     }
 
-    // Change state and trigger a DRQ or end interrupt based on blocks left
-    cardStatus = (cardStatus & ~0x1E00) | ((curBlock ? 0x6 : 0x4) << 9);
-    curAddress += hc ? 1 : (len << 2);
-    if (!curBlock) return sendInterrupt(2);
+    if (FILE *dst = transferPort ? nand : sd) {
+        uint64_t offset = transferHc ? curAddress << 9 : curAddress;
+        if (core.bootConfig.storage) {
+            core.bootConfig.storage->write(transferPort ? core.bootConfig.nand : core.bootConfig.sd,
+                dst, offset, data, len);
+        } else {
+#ifdef WINDOWS
+            int status = _fseeki64(dst, offset, SEEK_SET);
+#else
+            int status = fseeko(dst, offset, SEEK_SET);
+#endif
+            if (status || fwrite(data, 1, len, dst) != len)
+                throw std::runtime_error("Storage image write failed");
+        }
+    }
+
+    --curBlock;
+    card(transferPort).status = (card(transferPort).status & ~0x1E00) | ((curBlock ? 6 : 4) << 9);
+    curAddress += transferHc ? 1 : len;
+    if (!curBlock) {
+        transferActive = false;
+        core.ndma.clearDrq(0x6 + id);
+        return sendInterrupt(2);
+    }
     core.ndma.setDrq(0x6 + id);
 }
 
 void SdMmc::runCommand() {
+    if (!(sdCmd & 0x3F)) { // GO_IDLE_STATE also cancels a pending APP_CMD.
+        abortTransfer();
+        auto& other = core.sdMmcs[!id];
+        if (other.transferActive && other.transferPort == (sdPortSelect & 1)) other.abortTransfer();
+        card() = Card();
+        return; // No response.
+    }
     // Ensure the command is being run in normal mode
-    if (cardStatus & BIT(5)) {
+    if (card().status & BIT(5)) {
         LOG_WARN("Tried to run %s port %d CMD in app mode\n", (sdPortSelect & BIT(0)) ? "MMC" : "SD", id);
-        cardStatus &= ~BIT(5);
+        card().status &= ~BIT(5);
         return;
     }
 
     // Execute a normal SD/MMC command
     switch (uint8_t cmd = sdCmd & 0x3F) {
-        case 2: return getCid(); // ALL_GET_CID (stub)
+        case 2: return getCid(); // ALL_GET_CID
+        case 3:
+            if (sdPortSelect & 1) return pushResponse(0x80000000); // Existing MMC RCA behavior
+            card().status = (card().status & ~0x1F00) | (3 << 9) | BIT(8); // Standby, ready for data
+            return pushResponse(0x00010000 | card().status);
+        case 6: return switchFunction(); // SD SWITCH_FUNC
+        case 7:
+            card().status = (card().status & ~0x1F00) | ((sdCmdParam ? 4 : 3) << 9) | BIT(8);
+            return pushCardStatus();
         case 8: return setIfCond(); // SET_IF_COND
         case 9: return getCsd(); // GET_CSD
         case 10: return getCid(); // GET_CID
+        case 12: // STOP_TRANSMISSION
+            abortTransfer();
+            if (core.sdMmcs[!id].transferActive && core.sdMmcs[!id].transferPort == (sdPortSelect & 1))
+                core.sdMmcs[!id].abortTransfer();
+            card().status = (card().status & ~0x1E00) | (4 << 9) | BIT(8);
+            return pushCardStatus();
         case 13: return getStatus(); // GET_STATUS
         case 16: return setBlocklen(); // SET_BLOCKLEN
         case 17: return readSingleBlock(); // READ_SINGLE_BLOCK
@@ -246,7 +487,6 @@ void SdMmc::runCommand() {
         case 55: return appCmd(); // APP_CMD
 
     case 1: // SEND_OP_COND
-    case 3: // SET_RELATIVE_ADDR
         // Stub commands that want response bit 31 to be set
         LOG_WARN("Stubbed %s port %d command: CMD%d\n", (sdPortSelect & BIT(0)) ? "MMC" : "SD", id, cmd);
         return pushResponse(0x80000000);
@@ -254,22 +494,25 @@ void SdMmc::runCommand() {
     default:
         // Assume response R1 for unknown commands
         LOG_WARN("Unknown %s port %d command: CMD%d\n", (sdPortSelect & BIT(0)) ? "MMC" : "SD", id, cmd);
-        return pushResponse(cardStatus);
+        return pushCardStatus();
     }
 }
 
 void SdMmc::runAppCommand() {
     // Ensure the command is being run in app mode
-    if (~cardStatus & BIT(5)) {
+    if (~card().status & BIT(5)) {
         LOG_WARN("Tried to run %s port %d ACMD in normal mode\n", (sdPortSelect & BIT(0)) ? "MMC" : "SD", id);
         return;
     }
 
     // Return to normal mode for the next command
-    cardStatus &= ~BIT(5);
+    card().status &= ~BIT(5);
 
     // Execute an app SD/MMC command
     switch (uint8_t cmd = sdCmd & 0x3F) {
+        case 6: // SET_BUS_WIDTH (no serial-bus timing model)
+        case 42: // SET_CLR_CARD_DETECT
+            return pushCardStatus();
         case 13: return sdStatus(); // SD_STATUS
         case 41: return sdSendOpCond(); // SD_SEND_OP_COND
         case 51: return getScr(); // GET_SCR
@@ -277,7 +520,7 @@ void SdMmc::runAppCommand() {
     default:
         // Assume response R1 for unknown commands
         LOG_WARN("Unknown %s port %d command: ACMD%d\n", (sdPortSelect & BIT(0)) ? "MMC" : "SD", id, cmd);
-        return pushResponse(cardStatus);
+        return pushCardStatus();
     }
 }
 
@@ -287,100 +530,199 @@ void SdMmc::setIfCond() {
 }
 
 void SdMmc::getCsd() {
-    // Pretend to read the 128-bit CSD register
-    for (int i = 0; i < 4; i++)
-        pushResponse(0);
+    // Build the native 128-bit CSD in little-word order, then remove its
+    // CRC/end byte as the TMIO long-response registers do.
+    uint32_t csd[4] = {};
+    auto field = [&](unsigned bit, unsigned width, uint32_t value) {
+        for (unsigned i = 0; i < width; ++i)
+            if (value & BIT(i)) csd[(bit + i) / 32] |= BIT((bit + i) % 32);
+    };
+    bool mmc = sdPortSelect & 1;
+    uint64_t bytes = mmc ? nandSize : sdSize;
+    bool highCapacity = !mmc && bytes > UINT64_C(0x80000000);
+    field(96, 8, (!mmc && card().highSpeed) ? 0x5A : 0x32); // 50 or 25 MHz
+    field(84, 12, BIT(0) | BIT(2) | BIT(4) | (mmc ? 0 : BIT(8) | BIT(10))); // Basic/read/write; SD application/switch commands
+    field(46, 1, 1); // Single-block erase unit
+    field(39, 7, 0x7F);
+    field(26, 3, 2); // Write speed factor
+    if (highCapacity) {
+        field(126, 2, 1); // SD CSD v2
+        field(80, 4, 9);
+        field(22, 4, 9);
+        uint64_t units = std::min<uint64_t>(bytes >> 19, UINT64_C(1) << 22);
+        field(48, 22, units - 1); // 512 KiB units
+    } else {
+        // MMC keeps SPEC_VERS=0 with the legacy structure; do not advertise EXT_CSD support.
+        field(112, 8, 0x0E); // Nominal access time
+        // Legacy geometry: (C_SIZE+1) * 2^(C_SIZE_MULT+2+READ_BL_LEN).
+        // Round down to an encodable capacity; tiny synthetic images report 2 KiB.
+        bytes = std::max<uint64_t>(2048, std::min<uint64_t>(bytes, UINT64_C(0x80000000)));
+        unsigned length, mult;
+        bytes = legacyCapacity(bytes, length, mult);
+        field(80, 4, length);
+        field(22, 4, length);
+        field(62, 12, (bytes >> (length + mult + 2)) - 1);
+        field(47, 3, mult);
+        field(79, 1, 1); // Partial read/write blocks
+        field(21, 1, 1);
+    }
+    pushLongResponse(csd);
 }
 
 void SdMmc::getCid() {
-    // Get the card ID value as a response
-    for (int i = 0; i < 4; i++)
-        pushResponse(mmcCid[3 - i]);
+    if (sdPortSelect & 1) {
+        // NAND dumps supply CID in TMIO response format. Preserve those
+        // exact words: consumers also use this identity for NAND encryption.
+        for (int i = 3; i >= 0; --i) pushResponse(mmcCid[i]);
+        return;
+    }
+    // A raw SD image contains no CID. Give the virtual card its own stable
+    // identity, independent of NAND, image contents and SDHC negotiation.
+    // The configured path and logical size distinguish virtual media; moving
+    // or resizing an image represents a different card under this profile.
+    std::string identity = core.bootConfig.sd;
+    identity.push_back(0);
+    for (unsigned i = 0; i < 8; ++i) identity.push_back(uint8_t(sdSize >> (i * 8)));
+    auto digest = Sha::digest256(reinterpret_cast<const uint8_t*>(identity.data()), identity.size());
+    uint32_t serial = uint32_t(digest[0]) | (uint32_t(digest[1]) << 8) |
+        (uint32_t(digest[2]) << 16) | (uint32_t(digest[3]) << 24);
+    if (!serial) serial = 1;
+    const uint32_t cid[4] = {
+        (serial << 24) | 0x00017100, // Reserved=0; synthetic date January 2023; CRC/end byte omitted.
+        0x10000000 | (serial >> 8), // Revision 1.0 and 32-bit serial.
+        0x4245414E,                // Product name "3BEAN" (continuation).
+        0xFF334233                 // Synthetic MID 0xFF, OEM "3B", product-name first byte.
+    };
+    // SD 2.00 4.2: a successful ALL_SEND_CID advances a ready card to IDENT;
+    // SEND_CID only reads its identity. Full illegal-state rejection is separate.
+    if ((sdCmd & 0x3F) == 2 && (card().status & 0x1E00) == (1 << 9))
+        card().status = (card().status & ~0x1E00) | (2 << 9);
+    pushLongResponse(cid);
 }
 
 void SdMmc::getStatus() {
     // Get the status register without doing anything else
-    pushResponse(cardStatus);
+    pushCardStatus();
 }
 
 void SdMmc::setBlocklen() {
-    // Set the word length for multi-block reads and writes
-    blockLen = std::min(0x200U, sdCmdParam + 3) >> 2;
-    core.sdMmcs[!id].blockLen = blockLen;
-    pushResponse(cardStatus);
+    // SD 2.00 Tables 4-2/4-19: byte granularity, 1..512. A rejected
+    // command retains the previous length, including UINT32_MAX arguments.
+    if (!sdCmdParam || (!(sdPortSelect & 1) && sdCmdParam > 512))
+        return pushCardStatus(BIT(29));
+    // The legacy MMC profile still limits transfers to the host FIFO size;
+    // larger MMC block lengths/EXT_CSD remain outside this model.
+    card().blockLength = std::min(512U, sdCmdParam);
+    pushCardStatus();
 }
 
-void SdMmc::readSingleBlock() {
-    // Read a single block of data
+void SdMmc::beginTransfer(bool write, bool multiple) {
+    abortTransfer();
+    uint32_t length = card().highCapacity ? 512 : card().blockLength;
+    uint32_t errors = transferError(sdCmdParam, length, sdPortSelect & 1, card().highCapacity, write);
+    if (errors) return pushCardStatus(errors);
     curAddress = sdCmdParam;
-    curBlock = 1;
-    pushResponse(cardStatus);
-    core.schedule(Task(SDMMC0_READ_BLOCK + id), 1);
+    if (!write) prepareRead();
+    curBlock = multiple ? sdData16Blkcnt : 1;
+    pushCardStatus();
+    if (write) startWrite();
+    else core.schedule(Task(SDMMC0_READ_BLOCK + id), 1);
 }
 
-void SdMmc::readMultiBlock() {
-    // Read the first of multiple blocks of data
-    curAddress = sdCmdParam;
-    curBlock = sdData16Blkcnt;
-    pushResponse(cardStatus);
-    core.schedule(Task(SDMMC0_READ_BLOCK + id), 1);
-}
-
-void SdMmc::writeSingleBlock() {
-    // Prepare to write a single block of data
-    curAddress = sdCmdParam;
-    curBlock = 1;
-    pushResponse(cardStatus);
-    startWrite();
-}
-
-void SdMmc::writeMultiBlock() {
-    // Prepare to write multiple blocks of data
-    curAddress = sdCmdParam;
-    curBlock = sdData16Blkcnt;
-    pushResponse(cardStatus);
-    startWrite();
-}
+void SdMmc::readSingleBlock() { beginTransfer(false, false); }
+void SdMmc::readMultiBlock() { beginTransfer(false, true); }
+void SdMmc::writeSingleBlock() { beginTransfer(true, false); }
+void SdMmc::writeMultiBlock() { beginTransfer(true, true); }
 
 void SdMmc::appCmd() {
     // Switch to app command mode
-    cardStatus |= BIT(5);
-    pushResponse(cardStatus);
+    card().status |= BIT(5);
+    pushCardStatus();
 }
 
 void SdMmc::sdStatus() {
+    prepareRead();
     // Pretend to read the 512-bit SD status register
-    curBlock = 1;
+    curBlock = 0;
     for (int i = 0; i < 16; i++)
         pushFifo(0);
-    pushResponse(cardStatus);
+    pushCardStatus();
 }
 
 void SdMmc::sdSendOpCond() {
-    // Set the SD voltage window and return it along with high-capacity status
-    opCond = (opCond & ~0xFFFFFF) | (sdCmdParam & 0xFFFFFF);
-    pushResponse(opCond | ((~sdPortSelect & sdhc) << 30));
+    // SDHC/SDXC requires host HCS support. An OCR inquiry (zero voltage
+    // window) reports capability but does not finish initialization.
+    constexpr uint32_t voltage = 0x00FF8000;
+    bool highCapacity = sdSize > UINT64_C(0x80000000);
+    bool ready = (sdCmdParam & voltage) && (!highCapacity || (sdCmdParam & BIT(30)));
+    if (!(sdPortSelect & 1)) {
+        if (ready) card().highCapacity = highCapacity;
+        if (ready) card().status = (1 << 9); // Ready
+    }
+    opCond = voltage | (ready ? BIT(31) : 0) | ((ready && highCapacity) ? BIT(30) : 0);
+    pushResponse(opCond);
+
 }
 
 void SdMmc::getScr() {
-    // Pretend to read the 64-bit SD configuration register
-    curBlock = 1;
+    prepareRead();
+    // SCR bytes are transmitted MSB first: SD_SPEC=2 (2.00), 1/4-bit bus.
+    curBlock = 0;
+    card().status = (card().status & ~0x1E00) | (4 << 9);
+    pushFifo(0x00000502);
     pushFifo(0);
-    pushFifo(0);
-    pushResponse(cardStatus);
+    pushCardStatus();
+    core.ndma.setDrq(0x6 + id);
+}
+
+void SdMmc::switchFunction() {
+    // SD Physical Layer 2.00, section 4.3.10. MMC SWITCH is a different
+    // command and is not supported by the legacy MMC profile advertised here.
+    if ((sdPortSelect & 1) || (sdCmdParam & 0x7F000000) ||
+        (card().status & 0x1E00) != (4 << 9)) {
+        return pushCardStatus(BIT(22)); // Card ILLEGAL_COMMAND
+    }
+    uint8_t data[64] = {};
+    bool valid = true;
+    unsigned selected = card().highSpeed;
+    for (unsigned group = 0; group < 6; ++group) {
+        unsigned requested = (sdCmdParam >> (group * 4)) & 15;
+        unsigned result = requested == 15 ? (group ? 0 : card().highSpeed) : requested;
+        if (result > (group ? 0U : 1U)) { result = 15; valid = false; }
+        // Support bitmaps [495:400], and selections [399:376], MSB first.
+        data[13 - group * 2] = group ? 1 : 3;
+        data[16 - group / 2] |= result << ((group & 1) * 4);
+        if (!group) selected = result;
+    }
+    data[1] = valid ? 100 : 0; // Synthetic profile's maximum current: 100 mA.
+    data[17] = 1; // Status structure v1; all supported functions are ready.
+    if (valid && (sdCmdParam & BIT(31)))
+        card().highSpeed = selected;
+
+    prepareRead();
+    curBlock = 0;
+    for (unsigned i = 0; i < sizeof(data); i += 4)
+        pushFifo(uint32_t(data[i]) | (uint32_t(data[i + 1]) << 8) |
+            (uint32_t(data[i + 2]) << 16) | (uint32_t(data[i + 3]) << 24));
+    pushCardStatus();
+    core.ndma.setDrq(0x6 + id);
 }
 
 uint16_t SdMmc::readData16Fifo() {
+    if (!(sdSoftReset & 1)) return 0;
     // Pop a value from the 16-bit FIFO and check if empty
     if (dataFifo16.empty()) return sdData16Fifo;
     sdData16Fifo = dataFifo16.front();
     dataFifo16.pop();
     if (!dataFifo16.empty()) return sdData16Fifo;
 
+    core.ndma.clearDrq(0x6 + id);
+    if (!transferActive || transferWrite) return sdData16Fifo;
+
     // Trigger a 16-bit FIFO empty interrupt and read another block or finish with a data end interrupt
     sendInterrupt(25);
-    core.ndma.clearDrq(0x6 + id);
-    (cardStatus & 0x1E00) == (0x5 << 9) ? core.schedule(Task(SDMMC0_READ_BLOCK + id), 1) : sendInterrupt(2);
+    if (curBlock) core.schedule(Task(SDMMC0_READ_BLOCK + id), 1);
+    else { transferActive = false; sendInterrupt(2); }
     return sdData16Fifo;
 }
 
@@ -392,32 +734,84 @@ uint32_t SdMmc::readData32Fifo() {
     sdData32Irq &= ~BIT(8); // Not full
     if (!dataFifo32.empty()) return sdData32Fifo;
 
-    // Trigger a 32-bit FIFO empty interrupt if enabled
     sdData32Irq &= ~BIT(9);
+    core.ndma.clearDrq(0x6 + id);
+    if (!transferActive || transferWrite) return sdData32Fifo;
+
+    // Trigger a 32-bit FIFO empty interrupt if enabled
     if (sdData32Irq & BIT(12))
         core.interrupts.sendInterrupt(ARM9, 16 + (id << 1));
-    core.ndma.clearDrq(0x6 + id);
-
     // Read another block or finish with a data end interrupt
-    (cardStatus & 0x1E00) == (0x5 << 9) ? core.schedule(Task(SDMMC0_READ_BLOCK + id), 1) : sendInterrupt(2);
+    if (curBlock) core.schedule(Task(SDMMC0_READ_BLOCK + id), 1);
+    else { transferActive = false; sendInterrupt(2); }
     return sdData32Fifo;
 }
 
+void SdMmc::injectFault(Fault fault) {
+    if (fault != Fault::None && nextFault != Fault::None)
+        throw std::runtime_error("SD controller already has a pending injected fault");
+    nextFault = fault;
+}
+
+unsigned SdMmc::nativeResponseType() const {
+    unsigned command = sdCmd & 0x3F;
+    if ((sdCmd & 0xC0) == 0x40) return command == 41 ? 7 : 4;
+    switch (command) {
+        case 0: case 4: case 15: return 3; // No response
+        case 2: case 9: case 10: return 6; // R2
+        case 1: return 7; // MMC OCR
+        case 7: case 12: return 5; // R1b
+        default: return 4; // R1/R6/R7
+    }
+}
+
+void SdMmc::commandError(bool crc) {
+    sdErrDetail |= BIT(crc ? 8 : 16);
+    // A failed application-command attempt consumes APP_CMD.
+    if ((sdCmd & 0xC0) == 0x40) card().status &= ~BIT(5);
+    sendInterrupt(crc ? 17 : 22);
+}
+
 void SdMmc::writeCmd(uint16_t mask, uint16_t value) {
-    // Write to the SD_CMD register
-    // TODO: handle response type and other bits
     sdCmd = (sdCmd & ~mask) | (value & mask);
-
-    // Run the written command and send an interrupt for completion
-    sendInterrupt(0);
-    switch (uint8_t type = (sdCmd >> 6) & 0x3) {
-        case 0: return runCommand();
-        case 1: return runAppCommand();
-
-    default:
-        LOG_WARN("Unknown %s port %d command type: %d\n", (sdPortSelect & BIT(0)) ? "MMC" : "SD", id, type);
+    if (!(sdSoftReset & 1)) return;
+    sdErrDetail = BIT(13); // Detail flags clear on a new command; IRQ status is sticky.
+    unsigned native = nativeResponseType();
+    responseType = (sdCmd >> 8) & 7;
+    bool automatic = !responseType;
+    if (automatic) responseType = native; // Automatic response selection
+    if (((sdCmd >> 6) & 3) > 1 || responseType < 3 ||
+        (!automatic && responseType == 3 && (sdCmd & BIT(11)))) {
+        sendInterrupt(31); // Illegal command configuration
         return;
     }
+    if (!(sdPortSelect & 1) && !isCardInserted()) {
+        // A no-response command can finish on the bus without a card, but
+        // must not dispatch card logic or start a storage transfer.
+        if (responseType == 3) sendInterrupt(0);
+        else commandError(false);
+        return;
+    }
+    if (responseType != 3) {
+        if (native == 3) return commandError(false);
+        if ((responseType == 6) != (native == 6) || (native == 7 && responseType != 7))
+            return commandError(true);
+        // Injection targets the next eligible response, not no-response commands.
+        // R3 has no CRC, so a CRC fault remains pending until a checked response.
+        if (nextFault == Fault::Timeout || (nextFault == Fault::Crc && responseType != 7)) {
+            bool crc = nextFault == Fault::Crc;
+            nextFault = Fault::None;
+            return commandError(crc);
+        }
+    }
+    switch ((sdCmd >> 6) & 3) {
+        case 0: runCommand(); break;
+        case 1: runAppCommand(); break;
+        default:
+            sendInterrupt(31);
+            return;
+    }
+    sendInterrupt(0); // Command/response complete, including no-response commands
 }
 
 void SdMmc::writePortSelect(uint16_t mask, uint16_t value) {
@@ -438,19 +832,24 @@ void SdMmc::writeData16Blkcnt(uint16_t mask, uint16_t value) {
 
 void SdMmc::writeIrqStatus(uint32_t mask, uint32_t value) {
     // Acknowledge bits in the SD_IRQ_STATUS register
-    mask &= ~0xA0; // Always set
+    mask &= 0x8B7F031D; // Only latched IRQ flags; detect/lock pins are read-only.
     sdIrqStatus = (sdIrqStatus & ~mask) | (sdIrqStatus & value & mask);
 }
 
 void SdMmc::writeIrqMask(uint32_t mask, uint32_t value) {
     // Write to the SD_IRQ_MASK register
     mask &= 0x8B7F031D;
-    uint32_t old = sdIrqMask;
+    bool active = statusIrqActive();
     sdIrqMask = (sdIrqMask & ~mask) | (value & mask);
 
     // Trigger an ARM9 interrupt if a requested bit was newly unmasked
-    if (sdIrqStatus & old & ~sdIrqMask)
+    if (!active && statusIrqActive())
         core.interrupts.sendInterrupt(ARM9, 16 + (id << 1));
+}
+
+void SdMmc::writeExtIrqMask(uint32_t mask, uint32_t value) {
+    mask &= 0x00DB00DB;
+    sdExtIrqMask = (sdExtIrqMask & ~mask) | (value & mask);
 }
 
 void SdMmc::writeData16Blklen(uint16_t mask, uint16_t value) {
@@ -460,6 +859,8 @@ void SdMmc::writeData16Blklen(uint16_t mask, uint16_t value) {
 }
 
 void SdMmc::writeData16Fifo(uint16_t mask, uint16_t value) {
+    if (!(sdSoftReset & 1)) return;
+    prepareWrite();
     // Push a value to the 16-bit FIFO and check if full
     uint32_t size = (dataFifo16.size() << 1);
     if (size >= 0x200) return;
@@ -469,7 +870,7 @@ void SdMmc::writeData16Fifo(uint16_t mask, uint16_t value) {
     // Trigger a 16-bit FIFO full interrupt and write a block if in write mode
     sendInterrupt(24);
     core.ndma.clearDrq(0x6 + id);
-    if ((cardStatus & 0x1E00) == (0x6 << 9))
+    if (transferActive && transferWrite)
         core.schedule(Task(SDMMC0_WRITE_BLOCK + id), 1);
 }
 
@@ -498,6 +899,8 @@ void SdMmc::writeData32Blklen(uint16_t mask, uint16_t value) {
 }
 
 void SdMmc::writeData32Fifo(uint32_t mask, uint32_t value) {
+    if (!(sdSoftReset & 1)) return;
+    prepareWrite();
     // Push a value to the 32-bit FIFO and check if full
     uint32_t size = (dataFifo32.size() << 2);
     if (size >= 0x200) return;
@@ -512,6 +915,6 @@ void SdMmc::writeData32Fifo(uint32_t mask, uint32_t value) {
     core.ndma.clearDrq(0x6 + id);
 
     // Write a block if in write mode
-    if ((cardStatus & 0x1E00) == (0x6 << 9))
+    if (transferActive && transferWrite)
         core.schedule(Task(SDMMC0_WRITE_BLOCK + id), 1);
 }

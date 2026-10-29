@@ -20,6 +20,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <queue>
 
 class Core;
@@ -36,9 +37,17 @@ public:
     Cdma(Core &core, CdmaId id);
     void reset();
 
-    void setDrq(uint8_t type);
+    void setDrq(uint8_t type, bool burst = true, bool last = false);
     void clearDrq(uint8_t type);
+    void updateDrqRouting();
     void update();
+
+    // PL330 control bus: 0=single completion, 1=burst completion, 2=flush.
+    // The receiver returns true only when it accepts the stable message.
+    // An empty receiver uses the existing always-ready level-request bridge.
+    void setPeripheralHandler(uint8_t peripheral, std::function<bool(uint8_t)> handler);
+    void peripheralReady(uint8_t peripheral);
+    bool peripheralRequest(uint8_t peripheral, uint8_t type, bool last = false);
 
     uint32_t readInten() { return inten; }
     uint32_t readIntEventRis() { return intEventRis; }
@@ -56,6 +65,10 @@ public:
     uint32_t readDbgstatus() { return dbgstatus; }
     uint32_t readDbginst0() { return dbginst0; }
     uint32_t readDbginst1() { return dbginst1; }
+    uint32_t readCr0() const {
+        const uint32_t values[] = {0x001F1075, 0x003FF075, 0x00167035};
+        return values[id];
+    }
 
     void writeInten(uint32_t mask, uint32_t value);
     void writeIntclr(uint32_t mask, uint32_t value);
@@ -69,10 +82,37 @@ private:
     CpuId cpu;
 
     std::queue<uint8_t> fifos[8];
+    uint8_t swapBytes[8][16] = {}, swapCount[8] = {};
+    void pushByte(int i, uint8_t value);
+    void clearFifo(int i);
+    template <typename T> T readData(int i, uint32_t address, uint32_t control);
+    template <typename T> void writeData(int i, uint32_t address, T value, uint32_t control);
     uint32_t drqMask = 0;
+    uint32_t burstMask = 0, lastMask = 0;
+    uint32_t requestMask = 0, requestBurstMask = 0, requestLastMask = 0;
+    std::function<bool(uint8_t)> peripheralHandlers[32];
+    struct PeripheralMessage {
+        bool valid = false;
+        uint8_t type = 0;
+    } peripheralMessages[32];
+    struct PendingPeripheral {
+        bool valid = false, sent = false;
+        uint8_t peripheral = 0, type = 0, resume = 1;
+    } pendingPeripheral[8];
+    // -1 is idle; -2 retains an issued flush after its channel was killed.
+    int8_t flushChannel[32];
+    bool flushAccepted[32] = {};
+    bool deliveringPeripheral[32] = {};
+    void notifyPeripheral(int channel, uint8_t peripheral, uint8_t type);
+    void queuePeripheral(int channel);
+    void deliverPeripheral(uint8_t peripheral);
+    void cancelPeripheral(int channel);
     uint8_t dbgId = 0;
-    bool burstReq = false;
+    bool burstReq[8] = {};
+    bool lastReq[8] = {};
     bool scheduled = false;
+    bool debugInstruction = false;
+    uint32_t instructionPc = 0;
 
     uint32_t inten = 0;
     uint32_t intEventRis = 0;
@@ -91,15 +131,18 @@ private:
     uint32_t dbginst1 = 0;
 
     void triggerUpdate();
+    bool requestRouted(unsigned peripheral) const;
+    void updateInterrupts();
     void runOpcodes(int i);
     void fault(int i, int type);
-    void dmaStubC(int i, int inc);
+    void dmaBarrier(int i);
+    void dmaFlushp(int i);
 
     void dmaEnd(int i);
-    void dmaLd(int i);
+    void dmaLd(int i, bool burst = true);
     void dmaLds(int i);
     void dmaLdb(int i);
-    void dmaSt(int i);
+    void dmaSt(int i, bool burst = true, bool zero = false);
     void dmaSts(int i);
     void dmaStb(int i);
     void dmaLp0(int i);
@@ -110,10 +153,11 @@ private:
     void dmaStpb(int i);
     void dmaWfp(int i, uint16_t burst);
     void dmaSev(int i);
-    void dmaLpend0(int i);
-    void dmaLpend1(int i);
+    void dmaWfe(int i);
+    void wakeEvent(unsigned event);
+    void dmaLpend(int i, uint8_t opcode);
     void dmaAddhS(int i);
     void dmaAddhD(int i);
-    void dmaGoNs(int i);
+    void dmaGo(int i, bool nonSecure);
     void dmaMov(int i);
 };

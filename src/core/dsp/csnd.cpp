@@ -128,8 +128,8 @@ void Csnd::runSample() {
 
         // Get sample data based on the channel format
         switch (fmt) {
-            case 0: data = core.memory.read<uint8_t>(ARM11, chanCurrent[i]) << 8; break; // PCM8
-            case 1: data = core.memory.read<uint16_t>(ARM11, chanCurrent[i]); break; // PCM16
+            case 0: data = core.deviceRead<uint8_t>("CSND", ARM11, chanCurrent[i]) << 8; break; // PCM8
+            case 1: data = core.deviceRead<uint16_t>("CSND", ARM11, chanCurrent[i]); break; // PCM16
             case 2: data = adpcmSamples[i]; break; // ADPCM
 
         case 3: // Pulse/Noise
@@ -164,7 +164,7 @@ void Csnd::runSample() {
 
             case 2: { // ADPCM
                 // Get the next 4-bit ADPCM data value
-                uint8_t value = core.memory.read<uint8_t>(ARM11, chanCurrent[i]);
+                uint8_t value = core.deviceRead<uint8_t>("CSND", ARM11, chanCurrent[i]);
                 value = (value >> ((adpcmToggle & BIT(i)) ? 4 : 0)) & 0xF;
 
                 // Increment the data pointer every other 4-bit value

@@ -23,6 +23,32 @@ extern "C" {
 #endif
 
 namespace {
+// Keep classification attached to the Lua error value, not a sticky "last host
+// error" flag: pcall may handle a host failure and later raise an unrelated one.
+struct LuaHostError { int code; };
+LuaHostError* hostError(lua_State* L, int index) {
+    auto* value = static_cast<LuaHostError*>(luaL_testudata(L, index, "3Beans.HostError"));
+    if (!value || lua_rawlen(L, index) < sizeof(*value) ||
+        (value->code != ScriptHostError::File && value->code != ScriptHostError::Boot)) return nullptr;
+    return value;
+}
+void pushHostError(lua_State* L, int code, const char* message, size_t length) {
+    auto* value = static_cast<LuaHostError*>(lua_newuserdatauv(L, sizeof(LuaHostError) + length, 0));
+    value->code = code;
+    memcpy(value + 1, message, length);
+    if (luaL_newmetatable(L, "3Beans.HostError")) {
+        lua_pushcfunction(L, [](lua_State* L) -> int {
+            auto* value = hostError(L, 1);
+            if (value) lua_pushlstring(L, reinterpret_cast<const char*>(value + 1), lua_rawlen(L, 1) - sizeof(*value));
+            else lua_pushliteral(L, "Invalid host error");
+            return 1;
+        });
+        lua_setfield(L, -2, "__tostring");
+        lua_pushliteral(L, "3Beans host error");
+        lua_setfield(L, -2, "__metatable");
+    }
+    lua_setmetatable(L, -2);
+}
 std::string str(lua_State* L, int index) {
     if (lua_type(L, index) != LUA_TSTRING)
         throw std::runtime_error("Expected a string");
@@ -73,7 +99,7 @@ void validPathName(const std::string& name) {
 void readable(const std::string& path, bool writable, size_t minimum = 0) {
     FILE* f = fopen(path.c_str(), writable ? "rb+" : "rb");
     if (!f)
-        throw std::runtime_error("Cannot open " + path + (writable ? " for reading and writing" : " for reading"));
+        throw ScriptHostError(ScriptHostError::File, "Cannot open " + path + (writable ? " for reading and writing" : " for reading"));
     bool valid = true;
     if (minimum) {
         fseek(f, 0, SEEK_END);
@@ -82,11 +108,18 @@ void readable(const std::string& path, bool writable, size_t minimum = 0) {
     }
     fclose(f);
     if (!valid)
-        throw std::runtime_error("File is too short: " + path);
+        throw ScriptHostError(ScriptHostError::Boot, "File is too short: " + path);
 }
 int traceback(lua_State* L) {
-    const char* message = lua_tostring(L, 1);
+    auto* native = hostError(L, 1);
+    if (native) lua_pushlstring(L, reinterpret_cast<const char*>(native + 1), lua_rawlen(L, 1) - sizeof(*native));
+    const char* message = lua_tostring(L, native ? -1 : 1);
     luaL_traceback(L, L, message ? message : "Lua error (non-string value)", 1);
+    if (native) {
+        size_t size;
+        const char* trace = lua_tolstring(L, -1, &size);
+        pushHostError(L, native->code, trace, size);
+    }
     return 1;
 }
 } // namespace
@@ -124,7 +157,7 @@ void ScriptSession::setPath(const std::string& name, const std::string& path) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     validPathName(name);
     std::string absolute = absolutePath(path);
-    readable(absolute, name == "sd" || name == "nand", (name == "boot9" || name == "boot11") ? 0x10000 : 0);
+    readable(absolute, !copyOnWrite && (name == "sd" || name == "nand"), (name == "boot9" || name == "boot11") ? 0x10000 : 0);
     overrides[name] = absolute;
 }
 void ScriptSession::clearPath(const std::string& name) {
@@ -154,10 +187,14 @@ void ScriptSession::setTimeout(double seconds) {
                            : std::chrono::steady_clock::time_point{};
 }
 void ScriptSession::checkCancelled() {
-    if (cancelled.load())
+    if (cancelled.load()) {
+        errorCode = 5;
         throw std::runtime_error("Script execution cancelled");
-    if (deadline != std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now() >= deadline)
+    }
+    if (deadline != std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now() >= deadline) {
+        errorCode = 4;
         throw std::runtime_error("Script execution timed out");
+    }
 }
 Core& ScriptSession::requireCore() {
     if (!core)
@@ -174,19 +211,34 @@ void ScriptSession::start(bool reset) {
     checkCancelled();
     if (core && !reset)
         return;
+    if (systemType < -1 || systemType > 2 || unitType < -1 || unitType > 3)
+        throw std::runtime_error("Hardware model override out of range");
     auto p = paths("effective");
     readable(p["boot9"], false, 0x10000);
     readable(p["boot11"], false, 0x10000);
     for (auto& entry : overrides)
-        readable(entry.second, entry.first == "sd" || entry.first == "nand");
+        readable(entry.second, !copyOnWrite && (entry.first == "sd" || entry.first == "nand"));
     if (!cartPath.empty())
         readable(cartPath, false);
     BootConfig config;
+    config.sdInserted = sdCardInserted != 0;
+    config.sdWriteProtected = sdCardWriteProtected;
+    if (copyOnWrite) {
+        if (!storage) storage = std::make_shared<StorageOverlay>();
+        config.storage = storage;
+    }
+    if (systemType >= 0) config.systemType = systemType;
+    if (unitType >= 0) config.unitType = unitType;
     config.sd = p["sd"];
     config.nand = p["nand"];
     config.boot9 = p["boot9"];
     config.boot11 = p["boot11"];
-    if (!p["firm"].empty()) config.firm = std::make_shared<FirmImage>(p["firm"]);
+    if (!p["firm"].empty()) {
+        readable(p["firm"], false);
+        try { config.firm = std::make_shared<FirmImage>(p["firm"]); }
+        catch (const std::exception& e) { throw ScriptHostError(ScriptHostError::Boot, e.what()); }
+    }
+    config.trapUnknownRegisters = trapUnknownRegisters;
     config.trapUnhandled = trapUnhandled;
     config.headless = headless;
     config.forceSoftware = headless || !context;
@@ -203,12 +255,15 @@ void ScriptSession::start(bool reset) {
         } catch (...) {
             autoRun = false;
             paused = true;
-            throw std::runtime_error("Core initialization failed");
+            throw ScriptHostError(ScriptHostError::Boot, "Core initialization failed");
         }
     }
     std::fill_n(skipPending, MAX_CPUS, false);
     accesses.clear();
+    dmaAccesses.clear();
+    dmaOverflow = false;
     stepCpu = -1;
+    powerNotified = false;
     pause();
     attach();
     if (changed)
@@ -228,6 +283,8 @@ void ScriptSession::stop() {
             changed();
     }
     accesses.clear();
+    dmaAccesses.clear();
+    dmaOverflow = false;
     std::fill_n(skipPending, MAX_CPUS, false);
 }
 void ScriptSession::pause() {
@@ -235,15 +292,32 @@ void ScriptSession::pause() {
     autoRun = false;
 }
 void ScriptSession::resume() {
-    requireCore();
+    if (requireCore().i2c.powerRequest())
+        throw std::runtime_error("Guest requested power-off or reboot; reset the emulator before resuming");
     paused = false;
     autoRun = true;
+}
+std::string ScriptSession::handlePowerRequest() {
+    uint8_t request = core->i2c.powerRequest();
+    if (!request) return "";
+    // Deliver outside the CPU/MMIO call stack, and only once per core lifetime.
+    // For simultaneous requests, power-off takes precedence for the stop reason;
+    // getPowerRequest() preserves all bits without claiming hardware priority.
+    std::string reason = (request & 1) ? "poweroff" : "reboot";
+    pause();
+    if (!powerNotified) {
+        powerNotified = true;
+        emit(reason);
+    }
+    if (error && headless) throw std::runtime_error("Lua callback failed");
+    return reason;
 }
 void ScriptSession::refreshPipelines() {
     for (int i = 0; i < MAX_CPUS; ++i)
         core->arms[i].debugRefreshPipeline();
 }
 void ScriptSession::attach() {
+    core->setCacheDiagnostics(cacheDiagnostics);
     core->shouldYield = [this] { return cancelled.load() || std::chrono::steady_clock::now() >= quantumEnd; };
     core->beforeInstruction = [this](CpuId cpu) { return before(cpu); };
     core->afterInstruction = [this](CpuId cpu) { return after(cpu); };
@@ -255,6 +329,14 @@ void ScriptSession::attach() {
 void ScriptSession::refreshHooks() {
     if (!core)
         return;
+    bool watchDma = false;
+    for (const auto& cb : callbacks) if (cb.second.event == "dma") watchDma = true;
+    core->dmaAccess = nullptr;
+    if (watchDma) core->dmaAccess = [this](const DmaAccess& access) {
+        if (dmaAccesses.size() < 65536) dmaAccesses.push_back(access);
+        else dmaOverflow = true;
+    };
+    else { dmaAccesses.clear(); dmaOverflow = false; }
     core->watchReads = core->watchWrites = 0;
     core->beforeMask = core->afterMask = 0;
     for (auto& entry : points) {
@@ -269,7 +351,7 @@ void ScriptSession::refreshHooks() {
     core->afterMask = core->watchReads | core->watchWrites;
     if (stepCpu >= 0)
         core->afterMask |= BIT(stepCpu);
-    core->setDebugging(core->beforeMask || core->afterMask);
+    core->setDebugging(core->beforeMask || core->afterMask || cacheDiagnostics);
 }
 bool ScriptSession::before(CpuId cpu) {
     uint32_t address = core->arms[cpu].debugPc();
@@ -321,6 +403,7 @@ std::string ScriptSession::advance(int cpu, unsigned timeoutMs) {
     {
         std::lock_guard<std::recursive_mutex> lock(mutex);
         Core& c = requireCore();
+        if (c.i2c.powerRequest()) return handlePowerRequest();
         if (cpu == ARM11C || cpu == ARM11D)
             if (!c.n3dsMode)
                 throw std::runtime_error("CPU is unavailable on Old 3DS");
@@ -341,6 +424,11 @@ std::string ScriptSession::advance(int cpu, unsigned timeoutMs) {
             quantumEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
             uint64_t oldFrame = core->frameCounter;
             core->runFrame();
+            deliverDmaAccesses();
+            if (core->i2c.powerRequest()) {
+                reason = handlePowerRequest();
+                break;
+            }
             if (core->frameCounter != oldFrame)
                 emit("frame");
             if (paused) {
@@ -356,6 +444,15 @@ std::string ScriptSession::advance(int cpu, unsigned timeoutMs) {
                 break;
             }
         }
+    } catch (const UnknownRegisterError& e) {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        accesses.clear();
+        dmaAccesses.clear();
+        dmaOverflow = false;
+        stepCpu = -1;
+        refreshHooks();
+        logError(e.what());
+        throw;
     } catch (...) {
         std::lock_guard<std::recursive_mutex> lock(mutex);
         stepCpu = -1;
@@ -454,6 +551,8 @@ const char* ScriptSession::methodName(Method method) {
         return "pause";
     case Method::pressHome:
         return "pressHome";
+    case Method::pressPower:
+        return "pressPower";
     case Method::pressScreen:
         return "pressScreen";
     case Method::print:
@@ -470,6 +569,8 @@ const char* ScriptSession::methodName(Method method) {
         return "readRegister";
     case Method::releaseHome:
         return "releaseHome";
+    case Method::releasePower:
+        return "releasePower";
     case Method::releaseLStick:
         return "releaseLStick";
     case Method::releaseScreen:
@@ -484,6 +585,20 @@ const char* ScriptSession::methodName(Method method) {
         return "rows";
     case Method::runFrame:
         return "runFrame";
+    case Method::injectSdFault:
+        return "injectSdFault";
+    case Method::getSdCardState:
+        return "getSdCardState";
+    case Method::setSdCardState:
+        return "setSdCardState";
+    case Method::queueCaptureFrame:
+        return "queueCaptureFrame";
+    case Method::getPowerRequest:
+        return "getPowerRequest";
+    case Method::getCacheIssues:
+        return "getCacheIssues";
+    case Method::setCacheDiagnostics:
+        return "setCacheDiagnostics";
     case Method::screenshot:
         return "screenshot";
     case Method::setBreakpoint:
@@ -576,6 +691,13 @@ void ScriptSession::initLua() {
                              "pause",
                              "resume",
                              "runFrame",
+                             "getPowerRequest",
+                             "getCacheIssues",
+                             "setCacheDiagnostics",
+                             "injectSdFault",
+                             "getSdCardState",
+                             "setSdCardState",
+                             "queueCaptureFrame",
                              "currentFrame",
                              "currentCycle",
                              "frequency",
@@ -599,6 +721,8 @@ void ScriptSession::initLua() {
                              "releaseLStick",
                              "pressHome",
                              "releaseHome",
+                             "pressPower",
+                             "releasePower",
                              "screenshot"})
         bindMethod(name);
     // Domain handles resolve against the current core on every call, never retain pointers.
@@ -695,16 +819,30 @@ int ScriptSession::invoke(lua_State* L) {
         return session->dispatch(Method(lua_tointeger(L, lua_upvalueindex(2))),
                                  int(lua_tointeger(L, lua_upvalueindex(3))),
                                  int(lua_tointeger(L, lua_upvalueindex(4))));
+    } catch (const UnknownRegisterError& e) {
+        if (!session->failed()) session->logError(e.what());
+        lua_pushstring(L, e.what());
+    } catch (const ScriptHostError& e) {
+        pushHostError(L, e.kind, e.what(), strlen(e.what()));
     } catch (const std::exception& e) {
         lua_pushstring(L, e.what());
     }
     return lua_error(L);
 }
+void ScriptSession::logLuaError() {
+    if (auto* native = hostError(lua, -1)) {
+        if (errorCode == 1) errorCode = native->code;
+        logError(std::string(reinterpret_cast<const char*>(native + 1), lua_rawlen(lua, -1) - sizeof(*native)));
+    } else {
+        const char* message = lua_tostring(lua, -1);
+        logError(message ? message : "Lua error (non-string value)");
+    }
+}
 void ScriptSession::logError(const std::string& message) {
     error = true;
     pause();
-    if (output)
-        output("ERROR: " + message);
+    if (errorOutput) errorOutput("ERROR: " + message);
+    else if (output) output("ERROR: " + message);
 }
 bool ScriptSession::execute(int status) {
     if (status == LUA_OK) {
@@ -712,12 +850,12 @@ bool ScriptSession::execute(int status) {
         lua_insert(lua, -2);
         status = lua_pcall(lua, 0, 0, -2);
         if (status != LUA_OK) {
-            logError(lua_tostring(lua, -1));
+            logLuaError();
             lua_pop(lua, 1);
         }
         lua_pop(lua, 1);
     } else {
-        logError(lua_tostring(lua, -1));
+        logLuaError();
         lua_pop(lua, 1);
     }
     checkCancelled();
@@ -726,6 +864,7 @@ bool ScriptSession::execute(int status) {
 bool ScriptSession::runFile(const std::string& path) {
     initLua();
     error = false;
+    errorCode = 1;
     restoreInterruptHooks();
     try {
         checkCancelled();
@@ -754,11 +893,13 @@ bool ScriptSession::runFile(const std::string& path) {
         std::string dir = absolute.substr(0, absolute.find_last_of("/\\") + 1);
         pushString(lua, dir + "?.lua;" + dir + "?/init.lua;");
         if (lua_pcall(lua, 1, 0, 0) != LUA_OK) {
-            logError(lua_tostring(lua, -1));
+            logLuaError();
             lua_pop(lua, 1);
             return false;
         }
-        return execute(luaL_loadfile(lua, absolute.c_str()));
+        int status = luaL_loadfile(lua, absolute.c_str());
+        if (status == LUA_ERRFILE) errorCode = 3;
+        return execute(status);
     } catch (const std::exception& e) {
         logError(e.what());
         return false;
@@ -767,6 +908,7 @@ bool ScriptSession::runFile(const std::string& path) {
 bool ScriptSession::runString(const std::string& code) {
     initLua();
     error = false;
+    errorCode = 1;
     restoreInterruptHooks();
     try {
         checkCancelled();
@@ -783,6 +925,8 @@ void ScriptSession::resetScripts() {
     interruptedThreads.clear();
     points.clear();
     accesses.clear();
+    dmaAccesses.clear();
+    dmaOverflow = false;
     if (bufferOutput)
         for (auto& b : buffers)
             bufferOutput(b.second.name, "");
@@ -791,11 +935,15 @@ void ScriptSession::resetScripts() {
         lua_close(lua);
     lua = nullptr;
     error = false;
+    errorCode = 1;
+    cacheDiagnostics = false;
+    if (core) core->setCacheDiagnostics(false);
+    if (core) core->legacy.clearFrames();
     if (core)
         core->input.clearScriptInput();
     refreshHooks();
 }
-bool ScriptSession::call(int ref, const Access* access, int registration) {
+bool ScriptSession::call(int ref, const Access* access, int registration, const DmaAccess* dma) {
     int top = lua_gettop(lua);
     lua_pushcfunction(lua, traceback);
     lua_rawgeti(lua, LUA_REGISTRYINDEX, ref);
@@ -813,11 +961,27 @@ bool ScriptSession::call(int ref, const Access* access, int registration) {
             field(lua, "newValue", access->value);
         nargs = 1;
     }
+    if (dma) {
+        lua_newtable(lua);
+        lua_pushstring(lua, dma->engine); lua_setfield(lua, -2, "engine");
+        lua_pushstring(lua, cpuNames[dma->cpu]); lua_setfield(lua, -2, "bus");
+        field(lua, "channel", dma->channel);
+        field(lua, "address", dma->address);
+        field(lua, "width", dma->width);
+        field(lua, "value", dma->value);
+        field(lua, "accessType", dma->write ? 1 : 2);
+        if (dma->axi) {
+            field(lua, "axiProt", dma->prot);
+            field(lua, "axiCache", dma->cache);
+        }
+        lua_pushinteger(lua, dma->cycle); lua_setfield(lua, -2, "cycle");
+        nargs = 1;
+    }
     ++callbackDepth;
     int status = lua_pcall(lua, nargs, 0, top + 1);
     --callbackDepth;
     if (status != LUA_OK) {
-        logError(lua_tostring(lua, -1));
+        logLuaError();
         // Disable precisely the failed registration, including a failed breakpoint.
         if (access) {
             auto it = points.find(registration);
@@ -850,6 +1014,24 @@ void ScriptSession::emit(const std::string& event) {
             call(it->second.ref, nullptr, id);
     }
 }
+void ScriptSession::deliverDmaAccesses() {
+    if (dmaOverflow) {
+        dmaAccesses.clear();
+        dmaOverflow = false;
+        throw std::runtime_error("DMA trace exceeded 65536 accesses in one execution quantum");
+    }
+    std::vector<DmaAccess> pending;
+    pending.swap(dmaAccesses);
+    for (const auto& access : pending) {
+        std::vector<int> ids;
+        for (const auto& cb : callbacks) if (cb.second.event == "dma") ids.push_back(cb.first);
+        for (int id : ids) {
+            auto it = callbacks.find(id);
+            if (it != callbacks.end()) call(it->second.ref, nullptr, id, &access);
+        }
+    }
+}
+
 void ScriptSession::publishBuffer(int id) {
     Buffer& b = buffers.at(id);
     std::string text;
@@ -960,8 +1142,9 @@ int ScriptSession::dispatch(Method method, int cpu, int domain) {
             else
                 text += luaL_typename(lua, i);
         }
-        if (output)
-            output((method == Method::warn ? "WARNING: " : method == Method::error ? "ERROR: " : "") + text);
+        auto& sink = (method == Method::warn || method == Method::error) && errorOutput ? errorOutput : output;
+        if (sink)
+            sink((method == Method::warn ? "WARNING: " : method == Method::error ? "ERROR: " : "") + text);
         return 0;
     }
     if (method == Method::createBuffer) {
@@ -984,6 +1167,7 @@ int ScriptSession::dispatch(Method method, int cpu, int domain) {
         std::string event = str(lua, 2);
         int ref = functionRef(lua, 3), id = nextId++;
         callbacks[id] = {event, ref};
+        refreshHooks();
         lua_pushinteger(lua, id);
         return 1;
     }
@@ -995,6 +1179,7 @@ int ScriptSession::dispatch(Method method, int cpu, int domain) {
             if (it != callbacks.end()) {
                 luaL_unref(lua, LUA_REGISTRYINDEX, it->second.ref);
                 callbacks.erase(it);
+                refreshHooks();
                 found = true;
             }
         } else {
@@ -1094,7 +1279,68 @@ int ScriptSession::dispatch(Method method, int cpu, int domain) {
         lua_pushinteger(lua, id);
         return 1;
     }
+    if (method == Method::setCacheDiagnostics) {
+        requireOutsideCallback();
+        if (!lua_isboolean(lua, 2)) throw std::runtime_error("Expected a boolean");
+        cacheDiagnostics = lua_toboolean(lua, 2);
+        if (core) core->setCacheDiagnostics(cacheDiagnostics);
+        refreshHooks();
+        return 0;
+    }
     Core& c = requireCore();
+    if (method == Method::getCacheIssues) {
+        auto issues = c.cp15.takeCacheIssues();
+        lua_createtable(lua, int(issues.size()), 0);
+        unsigned index = 0;
+        for (const auto &issue : issues) {
+            lua_newtable(lua);
+            lua_pushstring(lua, issue.kind); lua_setfield(lua, -2, "kind");
+            lua_pushstring(lua, issue.engine ? issue.engine : "cpu"); lua_setfield(lua, -2, "engine");
+            lua_pushstring(lua, cpuNames[issue.cpu]); lua_setfield(lua, -2, "cpu");
+            lua_pushstring(lua, cpuNames[issue.owner]); lua_setfield(lua, -2, "owner");
+            field(lua, "address", issue.address); field(lua, "lineAddress", issue.address & ~31U);
+            field(lua, "width", issue.width); field(lua, "pc", issue.pc); field(lua, "cycle", issue.cycle);
+            lua_rawseti(lua, -2, ++index);
+        }
+        return 1;
+    }
+    if (method == Method::getSdCardState) {
+        lua_newtable(lua);
+        lua_pushboolean(lua, c.sdMmcs[0].isCardInserted()); lua_setfield(lua, -2, "inserted");
+        lua_pushboolean(lua, c.sdMmcs[0].isCardWriteProtected()); lua_setfield(lua, -2, "writeProtected");
+        return 1;
+    }
+    if (method == Method::setSdCardState) {
+        if (!lua_isboolean(lua, 2) || !lua_isboolean(lua, 3))
+            throw std::runtime_error("SD card state requires inserted and writeProtected booleans");
+        c.sdMmcs[0].setCardState(lua_toboolean(lua, 2), lua_toboolean(lua, 3));
+        sdCardInserted = lua_toboolean(lua, 2);
+        sdCardWriteProtected = lua_toboolean(lua, 3);
+        return 0;
+    }
+    if (method == Method::injectSdFault) {
+        unsigned controller = unsigned(integer(lua, 2, 1));
+        std::string kind = str(lua, 3);
+        SdMmc::Fault fault;
+        if (kind == "crc") fault = SdMmc::Fault::Crc;
+        else if (kind == "timeout") fault = SdMmc::Fault::Timeout;
+        else if (kind == "none") fault = SdMmc::Fault::None;
+        else throw std::runtime_error("SD fault must be crc, timeout, or none");
+        c.sdMmcs[controller].injectFault(fault);
+        return 0;
+    }
+    if (method == Method::queueCaptureFrame) {
+        unsigned screen = unsigned(integer(lua, 2, 1));
+        size_t size = 0;
+        if (lua_type(lua, 3) != LUA_TSTRING) throw std::runtime_error("Capture frame must be a byte string");
+        const char* bytes = lua_tolstring(lua, 3, &size);
+        c.legacy.queueFrame(screen, reinterpret_cast<const uint8_t*>(bytes), size);
+        return 0;
+    }
+    if (method == Method::getPowerRequest) {
+        lua_pushinteger(lua, c.i2c.powerRequest());
+        return 1;
+    }
     if ((cpu == ARM11C || cpu == ARM11D) && !c.n3dsMode)
         throw std::runtime_error("CPU is unavailable on Old 3DS");
     if (method == Method::currentFrame || method == Method::currentCycle || method == Method::frequency ||
@@ -1156,6 +1402,10 @@ int ScriptSession::dispatch(Method method, int cpu, int domain) {
     }
     if (method == Method::pressHome || method == Method::releaseHome) {
         c.input.setScriptHome(method == Method::pressHome);
+        return 0;
+    }
+    if (method == Method::pressPower || method == Method::releasePower) {
+        c.input.setScriptPower(method == Method::pressPower);
         return 0;
     }
     if (method == Method::screenshot) {
@@ -1247,9 +1497,10 @@ int ScriptSession::dispatch(Method method, int cpu, int domain) {
         for (uint64_t offset = 0; offset < length;) {
             checkCancelled();
             uint32_t addr = uint32_t(address + offset);
-            size_t chunk = std::min<uint64_t>(length - offset, 0x1000 - (addr & 0xFFF));
+            // ARM11 legacy small pages have independent 1KB access permissions.
+            size_t chunk = std::min<uint64_t>(length - offset, 0x400 - (addr & 0x3FF));
             uint8_t* page = domain == -2 ? (cpu == ARM9 ? c.memory.memMap9 : c.memory.memMap11)[addr >> 12].read
-                                         : c.cp15.getReadPtr(CpuId(cpu), addr);
+                                         : c.cp15.getReadPtr(CpuId(cpu), addr, false, chunk);
             if (page)
                 memcpy(&data[offset], page + (addr & 0xFFF), chunk);
             else

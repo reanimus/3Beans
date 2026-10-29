@@ -391,8 +391,10 @@ void b3Frame::showSettings(std::function<void()> dialog) {
 }
 
 void b3Frame::setHardware(wxCommandEvent &event) {
-    showSettings([] {
+    showSettings([this] {
         HardwareDialog hardwareDialog;
+        if (session.systemType >= 0 || session.unitType >= 0)
+            hardwareDialog.SetTitle("Saved Hardware Settings (temporary model overrides active)");
         hardwareDialog.ShowModal();
     });
 }

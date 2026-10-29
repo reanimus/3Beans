@@ -63,9 +63,12 @@ public:
     bool init();
     void reset();
 
-    void loadOtp(FILE *file);
+    void loadOtp(const uint32_t *data);
     void invalidateRange(uint32_t base, uint32_t offset, uint32_t length);
     void updateMap(bool arm9, uint32_t start, uint32_t end);
+    // CPU bus checks are separate from raw debugger/device memory access.
+    uint32_t cpuBusFault(CpuId id, uint32_t address, unsigned width, bool write, bool instruction);
+    uint32_t readCfg11CdmaPeripherals() const { return cfg11CdmaPeripherals; }
 
     template <typename T> T read(CpuId id, uint32_t address);
     template <typename T> void write(CpuId id, uint32_t address, T value);
@@ -93,6 +96,8 @@ private:
     uint32_t cfg11BrOverlayCnt = 0;
     uint32_t cfg11BrOverlayVal = 0;
     uint32_t cfg11MpCnt = 0;
+    uint32_t cfg11NullpageCnt = 0x10000;
+    uint32_t cfg11CdmaPeripherals = 0;
     uint8_t cfg9Sysprot9 = 0;
     uint8_t cfg9Sysprot11 = 0;
     uint32_t cfg9Extmemcnt9 = 0;
@@ -108,6 +113,7 @@ private:
     uint32_t readCfg11BrOverlayCnt() { return cfg11BrOverlayCnt; }
     uint32_t readCfg11BrOverlayVal() { return cfg11BrOverlayVal; }
     uint32_t readCfg11MpCnt() { return cfg11MpCnt; }
+    uint32_t readCfg11NullpageCnt() { return cfg11NullpageCnt; }
     uint8_t readCfg9Sysprot9() { return cfg9Sysprot9; }
     uint8_t readCfg9Sysprot11() { return cfg9Sysprot11; }
     uint8_t readCfg9Extmemcnt9() { return cfg9Extmemcnt9; }
@@ -121,6 +127,8 @@ private:
     void writeCfg11BrOverlayCnt(uint32_t mask, uint32_t value);
     void writeCfg11BrOverlayVal(uint32_t mask, uint32_t value);
     void writeCfg11MpCnt(uint32_t mask, uint32_t value);
+    void writeCfg11NullpageCnt(uint32_t mask, uint32_t value);
+    void writeCfg11CdmaPeripherals(uint32_t mask, uint32_t value);
     void writeCfg9Sysprot9(uint8_t value);
     void writeCfg9Sysprot11(uint8_t value);
     void writeCfg9Extmemcnt9(uint32_t mask, uint32_t value);

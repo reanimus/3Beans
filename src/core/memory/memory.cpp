@@ -71,9 +71,9 @@ void Memory::reset() {
     updateMap(true, 0x0, 0xFFFFFFFF);
 }
 
-void Memory::loadOtp(FILE *file) {
+void Memory::loadOtp(const uint32_t *data) {
     // Load encrypted OTP data from a file
-    fread(otpEncrypted, sizeof(uint32_t), 0x40, file);
+    memcpy(otpEncrypted, data, sizeof(otpEncrypted));
 
     // Use OTP data to seed the PRNG registers
     for (int i = 0; i < 0x10; i++) {
@@ -155,6 +155,56 @@ void Memory::updateMap(bool arm9, uint32_t start, uint32_t end) {
         core.cp15.mmuInvalidate(CpuId(i));
 }
 
+uint32_t Memory::cpuBusFault(CpuId id, uint32_t address, unsigned width, bool write, bool instruction) {
+    // Decode documented physical bus windows, independently of implemented host
+    // pointers/registers. AXI routes an address with no slave to DECERR.
+    uint64_t end = uint64_t(address) + width;
+    auto overlaps = [&](uint32_t lo, uint32_t hi) { return address < hi && end > lo; };
+    if (id != ARM9) {
+        if (overlaps(0x10000000,0x10100000)) return 8; // ARM9-private register bus.
+        if (!instruction && address < 0x1000) {
+            cfg11NullpageCnt |= BIT(16);
+            if (cfg11NullpageCnt & 1) return 0x1008; // Console's ExT qualifier for the null-page slave.
+        }
+        if (overlaps(0x17E00B00, 0x17E01000)) return 8; // MPCore reserved: DECERR.
+        if (overlaps(0x10400000, 0x10420000)) {
+            if (!write && end > 0x10404000) return 8; // Write-only GPU mirrors.
+            uint32_t offset = (address - 0x10400000) & 0x3FFF;
+            if ((offset < 0xC00 && uint64_t(offset) + width > 0x800) ||
+                (offset < 0x4000 && uint64_t(offset) + width > 0x2000)) return 8;
+        }
+        if (overlaps(0x17E10000, 0x17E11000) &&
+            (!(core.interrupts.readCfg11MpClkcnt() & 0x70000) || (!instruction && !write && width != 4))) return 8;
+        if (overlaps(0x1F000000, 0x1F400000) && !(cfg11MpCnt & 1)) return 8;
+    }
+    if (!write && overlaps(0x10310000, 0x10312000)) return 8; // CDMA-only capture FIFOs.
+    if (overlaps(0x1FF00000, 0x1FF80000)) {
+        const auto& map = (id == ARM9 ? memMap9 : memMap11)[address >> 12];
+        if (!(write ? map.write : map.read)) return 8; // No enabled DSP bank supplies this slot.
+    }
+    if (overlaps(0x28000000, 0x30000000) && !(core.interrupts.readCfg11MpClkcnt() & 0x70000)) return 8;
+    if (id == ARM9 && overlaps(0x08100000, 0x08180000) && !cfg9Extmemcnt9) return 8;
+    if (id == ARM9 && overlaps(0x10200000,0x18000000)) return 8; // ARM11-only register bus.
+
+    auto contains = [&](uint32_t lo, uint64_t hi) { return address >= lo && end <= hi; };
+    if (contains(0x10000000,0x18000000)) return 0; // I/O aperture; register coverage is separate.
+    if (id != ARM9 && contains(0,0x20000)) return 0; // Boot11 and its low mirror/overlay.
+    if (id == ARM9 && contains(0x08000000,0x08180000)) return 0;
+    if (contains(0x18000000,0x18600000)) return 0; // VRAM.
+    if (id != ARM9 && contains(0x1F000000,0x1F400000)) return 0;
+    if (contains(0x1FF00000,0x30000000)) return 0; // DSP/AXI WRAM and FCRAM, including gated regions above.
+    if (contains(0xFFFF0000,UINT64_C(0x100000000))) return 0; // High boot-ROM mirror.
+    // TCM overlays are selected before this external-bus decoder. With no
+    // enabled overlay or physical slave, even an MPU-permitted access fails.
+    return 8;
+}
+
+void Memory::writeCfg11NullpageCnt(uint32_t mask, uint32_t value) {
+    cfg11NullpageCnt = (cfg11NullpageCnt & ~(mask & 1)) | (value & mask & 1);
+    // Access flag is W0C: software can clear, but cannot manufacture an access.
+    if ((mask & BIT(16)) && !(value & BIT(16))) cfg11NullpageCnt &= ~BIT(16);
+}
+
 template <typename T> T Memory::readFallback(CpuId id, uint32_t address) {
     // Forward a read to I/O registers if within range
     if (address >= 0x10000000 && address < 0x18000000)
@@ -186,7 +236,7 @@ template <typename T> void Memory::writeFallback(CpuId id, uint32_t address, T v
 
 uint8_t Memory::readCfg9Unitinfo() {
     // Read the unit type, which needs to be changed for development systems
-    return Settings::unitType;
+    return core.bootConfig.unitType;
 }
 
 uint32_t Memory::readPrngSource(int i) {
@@ -227,6 +277,18 @@ void Memory::writeCfg11Wram32kData(int i, uint8_t value) {
     // Update the ARM11 and ARM9 memory maps in DSP data regions
     updateMap(false, 0x1FF40000, 0x1FF7FFFF);
     updateMap(true, 0x1FF40000, 0x1FF7FFFF);
+}
+
+void Memory::writeCfg11CdmaPeripherals(uint32_t mask, uint32_t value) {
+    if (!core.n3dsMode) return;
+    mask &= 0x3FFFF;
+    uint32_t next = (cfg11CdmaPeripherals & ~mask) | (value & mask);
+    if (next == cfg11CdmaPeripherals) return;
+    cfg11CdmaPeripherals = next;
+    // The producer's physical readiness is unchanged. Reconsider waiting
+    // channels on both sides of the request mux, including already-high DRQs.
+    core.cdmas[CDMA0].updateDrqRouting();
+    core.cdmas[CDMA1].updateDrqRouting();
 }
 
 void Memory::writeCfg11BrOverlayCnt(uint32_t mask, uint32_t value) {

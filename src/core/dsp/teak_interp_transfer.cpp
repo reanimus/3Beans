@@ -182,7 +182,7 @@ MOVMA_FUNC(movaRarab, 0, 0, writeAb40M[(opcode >> 4) & 0x3]) // MOVA MemRarOffsS
 int TeakInterp::movpPmareg(uint16_t opcode) { // MOVP ProgMemAx, Register
     // Move program memory addressed by an A accumulator to a register
     uint32_t address = 0x1FF00000 + ((regA[(opcode >> 5) & 0x1].v & 0x1FFFF) << 1);
-    (this->*writeRegM[opcode & 0x1F])(core.memory.read<uint16_t>(ARM11, address));
+    (this->*writeRegM[opcode & 0x1F])(core.deviceRead<uint16_t>("DSP-CODE", ARM11, address));
     return 1;
 }
 

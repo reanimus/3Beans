@@ -21,16 +21,29 @@
 #include "core.h"
 #include "firm.h"
 
+void Core::unknownRegister(const char* space, CpuId cpu, uint32_t address, unsigned width, bool write, uint32_t value) {
+    if (!bootConfig.trapUnknownRegisters) {
+        if (LOG_LEVEL <= 1 || !unknownRegisters.emplace(space, cpu, address, width, write).second) return;
+    }
+    char message[256];
+    const char* names[] = {"ARM11A", "ARM11B", "ARM11C", "ARM11D", "ARM9"};
+    snprintf(message, sizeof(message),
+        "Unknown register access: space=%s cpu=%s address=0x%08X width=%u direction=%s value=0x%08X",
+        space, names[cpu], address, width, write ? "write" : "read", value);
+    if (bootConfig.trapUnknownRegisters) throw UnknownRegisterError(message);
+    LOG_WARN("%s\n", message);
+}
+
 Core::Core(std::string &cartPath, std::function<void()> *contextFunc, const BootConfig &config): bootConfig(config), aes(*this), arms { ArmInterp(*this, ARM11A),
         ArmInterp(*this, ARM11B), ArmInterp(*this, ARM11C), ArmInterp(*this, ARM11D), ArmInterp(*this, ARM9) },
         cartridge(*this, cartPath), cdmas { Cdma(*this, CDMA0), Cdma(*this, CDMA1), Cdma(*this, XDMA) }, cp15(*this),
-        csnd(*this), gpu(*this, contextFunc), i2c(*this), input(*this), interrupts(*this), memory(*this),
+        csnd(*this), gpu(*this, contextFunc), i2c(*this), input(*this), interrupts(*this), legacy(*this), memory(*this),
         ndma(*this), pdc(*this), pxi(*this), rsa(*this), sdMmcs { SdMmc(*this), SdMmc(*this) }, shas { Sha(*this,
         0), Sha(*this, 1) }, timers(*this), vfp11s { Vfp11Interp(*this, ARM11A), Vfp11Interp(*this, ARM11B),
         Vfp11Interp(*this, ARM11C), Vfp11Interp(*this, ARM11D) }, wifi(*this), y2rs { Y2r(*this, 0), Y2r(*this, 1) } {
     // Determine system type automatically, or override if hardcoded
     n3dsMode = sdMmcs[0].init(sdMmcs[1]); // MMC init tells us
-    if (Settings::systemType) n3dsMode = (Settings::systemType == 2);
+    if (bootConfig.systemType) n3dsMode = (bootConfig.systemType == 2);
     LOG_INFO("Running in %s 3DS mode\n", n3dsMode ? "new" : "old");
 
     // Run any other post-construction initializers
@@ -79,19 +92,35 @@ Core::Core(std::string &cartPath, std::function<void()> *contextFunc, const Boot
     tasks[SDMMC1_READ_BLOCK] = std::bind(&SdMmc::readBlock, &sdMmcs[1]);
     tasks[SDMMC0_WRITE_BLOCK] = std::bind(&SdMmc::writeBlock, &sdMmcs[0]);
     tasks[SDMMC1_WRITE_BLOCK] = std::bind(&SdMmc::writeBlock, &sdMmcs[1]);
+    tasks[SDMMC0_CARD_DETECT] = std::bind(&SdMmc::detectCard, &sdMmcs[0]);
+    tasks[SDMMC1_CARD_DETECT] = std::bind(&SdMmc::detectCard, &sdMmcs[1]);
     tasks[WIFI_READ_BLOCK] = std::bind(&Wifi::readBlock, &wifi);
     tasks[WIFI_WRITE_BLOCK] = std::bind(&Wifi::writeBlock, &wifi);
     tasks[NTR_WORD_READY] = std::bind(&Cartridge::ntrWordReady, &cartridge);
     tasks[CTR_WORD_READY] = std::bind(&Cartridge::ctrWordReady, &cartridge);
+    tasks[INPUT_POWER_PRESS] = std::bind(&Input::powerPress, &input);
+    tasks[INPUT_POWER_HOLD] = std::bind(&Input::powerHold, &input);
+    tasks[PDC0_END_VBLANK] = std::bind(&Pdc::endVblank, &pdc, 0);
+    tasks[PDC1_END_VBLANK] = std::bind(&Pdc::endVblank, &pdc, 1);
+    tasks[LEGACY0_UPDATE] = std::bind(&Legacy::update, &legacy, 0);
+    tasks[LEGACY1_UPDATE] = std::bind(&Legacy::update, &legacy, 1);
 
     // Schedule the initial tasks
     schedule(RESET_CYCLES, 0x7FFFFFFFFFFFFFFF);
     schedule(END_FRAME, 268111856 / 60);
     schedule(CSND_SAMPLE, 2048);
+    // CP14 COMMTX is asserted while each physically present core's wDTR is
+    // empty. D107/D108 establish SPI 33/35; extra cores follow the same map.
+    for (unsigned cpu = 0; cpu < (n3dsMode ? 4U : 2U); ++cpu)
+        interrupts.setInputLevel(33 + 2 * cpu, true);
     if (bootConfig.firm) bootConfig.firm->boot(*this);
 }
 
 Core::~Core() {
+    // Finish GPU work and renderer readback while every dependency (including
+    // extended RAM and the DSP) is alive. Member destruction runs in reverse
+    // order and would otherwise destroy Memory before Gpu.
+    gpu.syncRender(true);
     // Clean up the DSP
     delete dsp;
 }
@@ -230,6 +259,12 @@ void Core::updateRunFunc() {
     running.store(false);
 }
 
+void Core::cancel(Task task) {
+    events.erase(std::remove_if(events.begin(), events.end(), [&](const Event &event) {
+        return event.task == &tasks[task];
+    }), events.end());
+}
+
 void Core::schedule(Task task, uint64_t cycles) {
     // Add a task to the scheduler, sorted by least to most cycles until execution
     Event event(&tasks[task], globalCycles + cycles);
@@ -241,4 +276,15 @@ void Core::setDebugging(bool enabled) {
     if (debugging == enabled) return;
     debugging = enabled;
     updateRunFunc();
+}
+
+void Core::setCacheDiagnostics(bool enabled) {
+    // Drain and join the worker before touching non-atomic diagnostic state.
+    // Preserve the renderer and saved threading choice. While observing,
+    // GPU memory traffic runs on the emulation thread in submission order.
+    diagnosticGpuSync = true;
+    gpu.syncRender();
+    cp15.setCacheDiagnostics(enabled);
+    diagnosticGpuSync = enabled;
+    gpu.syncRender();
 }

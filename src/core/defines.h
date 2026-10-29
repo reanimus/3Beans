@@ -20,6 +20,7 @@
 #pragma once
 
 #include <cstdio>
+#include <cstdint>
 
 enum CpuId {
     ARM11A,
@@ -29,6 +30,21 @@ enum CpuId {
     ARM9,
     MAX_CPUS,
     ARM11 = ARM11A
+};
+
+enum class ExclusivePolicy { Local, Coherent, External };
+
+// Physical bus data access, excluding DMA instruction fetches and fill sources.
+struct DmaAccess {
+    const char* engine;
+    unsigned channel;
+    CpuId cpu;
+    uint32_t address, value;
+    unsigned width;
+    bool write;
+    uint64_t cycle;
+    bool axi;
+    uint8_t prot, cache;
 };
 
 // Simple bit macros
@@ -43,10 +59,15 @@ enum CpuId {
 #define U8TO16(data, index) (*(uint16_t*)&(data)[index])
 #define U8TO32(data, index) (*(uint32_t*)&(data)[index])
 
-// Macros to perform bit rotations
+// Bit rotations. Mask both shift counts so a zero rotation never shifts by
+// the word width (undefined in C++, even when the host masks shift counts).
 #define ROL8(v, s) ((v << s) | (v >> (8 - s)))
-#define ROL32(v, s) ((v << s) | (v >> (32 - s)))
-#define ROR32(v, s) ((v >> s) | (v << (32 - s)))
+inline uint32_t ROL32(uint32_t value, unsigned shift) {
+    return (value << (shift & 31)) | (value >> ((0U - shift) & 31));
+}
+inline uint32_t ROR32(uint32_t value, unsigned shift) {
+    return (value >> (shift & 31)) | (value << ((0U - shift) & 31));
+}
 
 // Macro to handle differing mkdir arguments on Windows
 #ifdef WINDOWS

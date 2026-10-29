@@ -124,7 +124,7 @@ FORCE_INLINE uint32_t ArmInterp::rprr(uint32_t opcode) { // Rm,ROR #i
     // A shift of 0 translates to a1 rotate with carry of 1
     uint32_t value = *registers[opcode & 0xF];
     uint8_t shift = (opcode >> 7) & 0x1F;
-    return shift ? ((value << (32 - shift)) | (value >> shift)) : (((cpsr & BIT(29)) << 2) | (value >> 1));
+    return shift ? (ROR32(value, shift)) : (((cpsr & BIT(29)) << 2) | (value >> 1));
 }
 
 FORCE_INLINE int ArmInterp::ldrsbOf(uint32_t opcode, uint32_t op2) { // LDRSB Rd,[Rn,op2]
@@ -222,24 +222,50 @@ FORCE_INLINE int ArmInterp::strOf(uint32_t opcode, uint32_t op2) { // STR Rd,[Rn
     return 1;
 }
 
-FORCE_INLINE int ArmInterp::ldrdOf(uint32_t opcode, uint32_t op2) { // LDRD Rd,[Rn,op2]
-    // Double word load, pre-adjust without writeback
-    uint32_t *op0 = registers[(opcode >> 12) & 0xF];
-    if (op0 == registers[15]) return 1;
-    uint32_t op1 = *registers[(opcode >> 16) & 0xF];
-    op0[0] = core.cp15.read<uint32_t>(id, op1 += op2);
-    op0[1] = core.cp15.read<uint32_t>(id, op1 + 4);
+int ArmInterp::loadDouble(uint32_t opcode, uint32_t address, bool writeback, uint32_t newBase) {
+    unsigned rd = (opcode >> 12) & 15;
+    uint32_t *baseRegister = registers[(opcode >> 16) & 15];
+    core.cp15.checkDoubleAlignment(id, address, false);
+    uint32_t low = core.cp15.read<uint32_t>(id, address);
+    // The memory address stays fixed even when Rn aliases a loaded register.
+    // ARM9 writes back between the words; on MPCore the loaded values win.
+    if (writeback && id != ARM9) *baseRegister = newBase;
+    *registers[rd] = low;
+    if (writeback && id == ARM9) *baseRegister = newBase;
+    uint32_t high = core.cp15.read<uint32_t>(id, address + 4);
+    if (rd != 14) *registers[rd + 1] = high;
+    else if (id == ARM9) {
+        *registers[15] = high;
+        cpsr |= (high & 1) << 5;
+        flushPipeline();
+        return 6;
+    }
+    // MPCore reads both words but ignores the PC destination in the r14 pair.
     return 2;
 }
 
-FORCE_INLINE int ArmInterp::strdOf(uint32_t opcode, uint32_t op2) { // STRD Rd,[Rn,op2]
-    // Double word store, pre-adjust without writeback
-    uint32_t *op0 = registers[(opcode >> 12) & 0xF];
-    if (op0 == registers[15]) return 1;
-    uint32_t op1 = *registers[(opcode >> 16) & 0xF];
-    core.cp15.write<uint32_t>(id, op1 += op2, op0[0]);
-    core.cp15.write<uint32_t>(id, op1 + 4, op0[1]);
+int ArmInterp::storeDouble(uint32_t opcode, uint32_t address, bool writeback, uint32_t newBase) {
+    unsigned rd = (opcode >> 12) & 15;
+    uint32_t *baseRegister = registers[(opcode >> 16) & 15];
+    // Register pointers select banks independently; banked LR is not adjacent
+    // to R15 in host storage. Snapshot both operands before any writeback.
+    uint32_t low = *registers[rd], high = *registers[rd + 1];
+    if (rd == 14 && id == ARM9) high += 4; // ARM9 stores instruction + 12.
+    core.cp15.checkDoubleAlignment(id, address, true);
+    core.cp15.write<uint32_t>(id, address, low);
+    core.cp15.write<uint32_t>(id, address + 4, high);
+    if (writeback) *baseRegister = newBase;
     return 2;
+}
+
+FORCE_INLINE int ArmInterp::ldrdOf(uint32_t opcode, uint32_t op2) { // LDRD Rd,[Rn,op2]
+    uint32_t base = *registers[(opcode >> 16) & 15];
+    return loadDouble(opcode, base + op2, false, 0);
+}
+
+FORCE_INLINE int ArmInterp::strdOf(uint32_t opcode, uint32_t op2) { // STRD Rd,[Rn,op2]
+    uint32_t base = *registers[(opcode >> 16) & 15];
+    return storeDouble(opcode, base + op2, false, 0);
 }
 
 FORCE_INLINE int ArmInterp::ldrsbPr(uint32_t opcode, uint32_t op2) { // LDRSB Rd,[Rn,op2]!
@@ -341,23 +367,13 @@ FORCE_INLINE int ArmInterp::strPr(uint32_t opcode, uint32_t op2) { // STR Rd,[Rn
 }
 
 FORCE_INLINE int ArmInterp::ldrdPr(uint32_t opcode, uint32_t op2) { // LDRD Rd,[Rn,op2]!
-    // Double word load, pre-adjust with writeback
-    uint32_t *op0 = registers[(opcode >> 12) & 0xF];
-    if (op0 == registers[15]) return 1;
-    uint32_t *op1 = registers[(opcode >> 16) & 0xF];
-    op0[0] = core.cp15.read<uint32_t>(id, *op1 += op2);
-    op0[1] = core.cp15.read<uint32_t>(id, *op1 + 4);
-    return 2;
+    uint32_t base = *registers[(opcode >> 16) & 15];
+    return loadDouble(opcode, base + op2, true, base + op2);
 }
 
 FORCE_INLINE int ArmInterp::strdPr(uint32_t opcode, uint32_t op2) { // STRD Rd,[Rn,op2]!
-    // Double word store, pre-adjust with writeback
-    uint32_t *op0 = registers[(opcode >> 12) & 0xF];
-    if (op0 == registers[15]) return 1;
-    uint32_t *op1 = registers[(opcode >> 16) & 0xF];
-    core.cp15.write<uint32_t>(id, *op1 += op2, op0[0]);
-    core.cp15.write<uint32_t>(id, *op1 + 4, op0[1]);
-    return 2;
+    uint32_t base = *registers[(opcode >> 16) & 15];
+    return storeDouble(opcode, base + op2, true, base + op2);
 }
 
 FORCE_INLINE int ArmInterp::ldrsbPt(uint32_t opcode, uint32_t op2) { // LDRSB Rd,[Rn],op2
@@ -387,11 +403,12 @@ FORCE_INLINE int ArmInterp::ldrshPt(uint32_t opcode, uint32_t op2) { // LDRSH Rd
 }
 
 FORCE_INLINE int ArmInterp::ldrbPt(uint32_t opcode, uint32_t op2) { // LDRB Rd,[Rn],op2
+    // P=0,W=1 selects the T variant: only the data access uses User permissions.
     // Byte load, post-adjust
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t *op1 = registers[(opcode >> 16) & 0xF];
     uint32_t address = (*op1 += op2) - op2;
-    *op0 = core.cp15.read<uint8_t>(id, address);
+    *op0 = core.cp15.read<uint8_t>(id, address, opcode & BIT(21));
 
     // Handle pipelining and THUMB switching
     if (op0 != registers[15]) return 1;
@@ -401,11 +418,12 @@ FORCE_INLINE int ArmInterp::ldrbPt(uint32_t opcode, uint32_t op2) { // LDRB Rd,[
 }
 
 FORCE_INLINE int ArmInterp::strbPt(uint32_t opcode, uint32_t op2) { // STRB Rd,[Rn],op2
+    // P=0,W=1 selects the T variant: only the data access uses User permissions.
     // Byte store, post-adjust
     // When used as Rd, the program counter is read with +4
     uint32_t op0 = *registers[(opcode >> 12) & 0xF] + (((opcode & 0xF000) == 0xF000) << 2);
     uint32_t *op1 = registers[(opcode >> 16) & 0xF];
-    core.cp15.write<uint8_t>(id, *op1, op0);
+    core.cp15.write<uint8_t>(id, *op1, op0, opcode & BIT(21));
     *op1 += op2;
     return 1;
 }
@@ -434,11 +452,12 @@ FORCE_INLINE int ArmInterp::strhPt(uint32_t opcode, uint32_t op2) { // STRH Rd,[
 }
 
 FORCE_INLINE int ArmInterp::ldrPt(uint32_t opcode, uint32_t op2) { // LDR Rd,[Rn],op2
+    // P=0,W=1 selects the T variant: only the data access uses User permissions.
     // Word load, post-adjust
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t *op1 = registers[(opcode >> 16) & 0xF];
     uint32_t address = (*op1 += op2) - op2;
-    *op0 = core.cp15.read<uint32_t>(id, address);
+    *op0 = core.cp15.read<uint32_t>(id, address, opcode & BIT(21));
 
     // Rotate misaligned reads on ARM9
     if (id == ARM9 && (address & 0x3)) {
@@ -454,35 +473,24 @@ FORCE_INLINE int ArmInterp::ldrPt(uint32_t opcode, uint32_t op2) { // LDR Rd,[Rn
 }
 
 FORCE_INLINE int ArmInterp::strPt(uint32_t opcode, uint32_t op2) { // STR Rd,[Rn],op2
+    // P=0,W=1 selects the T variant: only the data access uses User permissions.
     // Word store, post-adjust
     // When used as Rd, the program counter is read with +4
     uint32_t op0 = *registers[(opcode >> 12) & 0xF] + (((opcode & 0xF000) == 0xF000) << 2);
     uint32_t *op1 = registers[(opcode >> 16) & 0xF];
-    core.cp15.write<uint32_t>(id, *op1, op0);
+    core.cp15.write<uint32_t>(id, *op1, op0, opcode & BIT(21));
     *op1 += op2;
     return 1;
 }
 
 FORCE_INLINE int ArmInterp::ldrdPt(uint32_t opcode, uint32_t op2) { // LDRD Rd,[Rn],op2
-    // Double word load, post-adjust
-    uint32_t *op0 = registers[(opcode >> 12) & 0xF];
-    if (op0 == registers[15]) return 1;
-    uint32_t *op1 = registers[(opcode >> 16) & 0xF];
-    uint32_t address = (*op1 += op2) - op2;
-    op0[0] = core.cp15.read<uint32_t>(id, address);
-    op0[1] = core.cp15.read<uint32_t>(id, address + 4);
-    return 2;
+    uint32_t base = *registers[(opcode >> 16) & 15];
+    return loadDouble(opcode, base, true, base + op2);
 }
 
 FORCE_INLINE int ArmInterp::strdPt(uint32_t opcode, uint32_t op2) { // STRD Rd,[Rn],op2
-    // Double word store, post-adjust
-    uint32_t *op0 = registers[(opcode >> 12) & 0xF];
-    if (op0 == registers[15]) return 1;
-    uint32_t *op1 = registers[(opcode >> 16) & 0xF];
-    core.cp15.write<uint32_t>(id, *op1, op0[0]);
-    core.cp15.write<uint32_t>(id, *op1 + 4, op0[1]);
-    *op1 += op2;
-    return 2;
+    uint32_t base = *registers[(opcode >> 16) & 15];
+    return storeDouble(opcode, base, true, base + op2);
 }
 
 int ArmInterp::ldmda(uint32_t opcode) { // LDMDA Rn, <Rlist>
@@ -749,7 +757,7 @@ int ArmInterp::ldmdaU(uint32_t opcode) { // LDMDA Rn, <Rlist>^
 
     // Handle pipelining and mode/THUMB switching
     if (~opcode & BIT(15)) return m + (m < 2);
-    if (spsr) setCpsr(*spsr);
+    restoreSpsr();
     cpsr |= (*registers[15] & 0x1) << 5;
     flushPipeline();
     return m + 4;
@@ -779,7 +787,7 @@ int ArmInterp::ldmiaU(uint32_t opcode) { // LDMIA Rn, <Rlist>^
 
     // Handle pipelining and mode/THUMB switching
     if (~opcode & BIT(15)) return m + (m < 2);
-    if (spsr) setCpsr(*spsr);
+    restoreSpsr();
     cpsr |= (*registers[15] & 0x1) << 5;
     flushPipeline();
     return m + 4;
@@ -810,7 +818,7 @@ int ArmInterp::ldmdbU(uint32_t opcode) { // LDMDB Rn, <Rlist>^
 
     // Handle pipelining and mode/THUMB switching
     if (~opcode & BIT(15)) return m + (m < 2);
-    if (spsr) setCpsr(*spsr);
+    restoreSpsr();
     cpsr |= (*registers[15] & 0x1) << 5;
     flushPipeline();
     return m + 4;
@@ -840,7 +848,7 @@ int ArmInterp::ldmibU(uint32_t opcode) { // LDMIB Rn, <Rlist>^
 
     // Handle pipelining and mode/THUMB switching
     if (~opcode & BIT(15)) return m + (m < 2);
-    if (spsr) setCpsr(*spsr);
+    restoreSpsr();
     cpsr |= (*registers[15] & 0x1) << 5;
     flushPipeline();
     return m + 4;
@@ -874,7 +882,7 @@ int ArmInterp::ldmdaUW(uint32_t opcode) { // LDMDA Rn!, <Rlist>^
 
     // Handle pipelining and mode/THUMB switching
     if (~opcode & BIT(15)) return m + (m < 2);
-    if (spsr) setCpsr(*spsr);
+    restoreSpsr();
     cpsr |= (*registers[15] & 0x1) << 5;
     flushPipeline();
     return m + 4;
@@ -911,7 +919,7 @@ int ArmInterp::ldmiaUW(uint32_t opcode) { // LDMIA Rn!, <Rlist>^
 
     // Handle pipelining and mode/THUMB switching
     if (~opcode & BIT(15)) return m + (m < 2);
-    if (spsr) setCpsr(*spsr);
+    restoreSpsr();
     cpsr |= (*registers[15] & 0x1) << 5;
     flushPipeline();
     return m + 4;
@@ -949,7 +957,7 @@ int ArmInterp::ldmdbUW(uint32_t opcode) { // LDMDB Rn!, <Rlist>^
 
     // Handle pipelining and mode/THUMB switching
     if (~opcode & BIT(15)) return m + (m < 2);
-    if (spsr) setCpsr(*spsr);
+    restoreSpsr();
     cpsr |= (*registers[15] & 0x1) << 5;
     flushPipeline();
     return m + 4;
@@ -986,7 +994,7 @@ int ArmInterp::ldmibUW(uint32_t opcode) { // LDMIB Rn!, <Rlist>^
 
     // Handle pipelining and mode/THUMB switching
     if (~opcode & BIT(15)) return m + (m < 2);
-    if (spsr) setCpsr(*spsr);
+    restoreSpsr();
     cpsr |= (*registers[15] & 0x1) << 5;
     flushPipeline();
     return m + 4;
@@ -1041,14 +1049,14 @@ int ArmInterp::msrIc(uint32_t opcode) { // MSR CPSR,#i
             case 0x02: return wfe(opcode); // WFE
             case 0x03: return wfi(opcode); // WFI
             case 0x04: return sev(opcode); // SEV
-            default: return unkArm(opcode);
+            default: return 1; // Unallocated ARM hints execute as NOP on ARMv6K.
         }
     }
 
     // Rotate the immediate value
     uint32_t value = opcode & 0xFF;
     uint8_t shift = (opcode >> 7) & 0x1E;
-    uint32_t op1 = (value << (32 - shift)) | (value >> shift);
+    uint32_t op1 = ROR32(value, shift);
 
     // Write the first 8 bits of the status flags, only changing the CPU mode when not in user mode
     if (opcode & BIT(16)) {
@@ -1069,7 +1077,7 @@ int ArmInterp::msrIs(uint32_t opcode) { // MSR SPSR,#i
     if (!spsr) return 1;
     uint32_t value = opcode & 0xFF;
     uint8_t shift = (opcode >> 7) & 0x1E;
-    uint32_t op1 = (value << (32 - shift)) | (value >> shift);
+    uint32_t op1 = ROR32(value, shift);
 
     // Write the saved status flags in 8-bit blocks
     for (int i = 0; i < 4; i++) {
@@ -1106,15 +1114,53 @@ int ArmInterp::mrc(uint32_t opcode) { // MRC Pn,<cpopc>,Rd,Cn,Cm,<cp>
     switch (pn) {
     case 10: // VFP11 (single)
         if (id == ARM9) break; // ARM11-exclusive
-        return core.vfp11s[id].readSingleS(cpopc, rd, cn, cm, cp) ? 1 : unhandledInstruction();
+        if (!core.cp15.coprocessorAllowed(id, pn, (cpsr & 31) == 0x10)) return undefinedInstruction();
+        return core.vfp11s[id].readSingleS(cpopc, rd, cn, cm, cp) ? 1 : undefinedInstruction();
 
     case 11: // VFP11 (double)
         if (id == ARM9) break; // ARM11-exclusive
-        return core.vfp11s[id].readSingleD(cpopc, rd, cn, cm, cp) ? 1 : unhandledInstruction();
+        if (!core.cp15.coprocessorAllowed(id, pn, (cpsr & 31) == 0x10)) return undefinedInstruction();
+        return core.vfp11s[id].readSingleD(cpopc, rd, cn, cm, cp) ? 1 : undefinedInstruction();
 
-    case 15: // CP15
-        *rd = core.cp15.readReg(id, cn, cm, cp);
+    case 14: { // CP14, after the permission/decode check in runOpcode.
+        uint32_t value;
+        if (!cpopc && !cn && !cp && (cm == 0 || cm == 1 || cm == 5))
+            value = cm == 0 ? 0x15110005 : cm == 1 ? debugStatus : 0;
+        else if (cpopc == 1 && !cn) value = 0; // Measured privileged trace read bank.
+        else if (cpopc == 7 && !cm && !cp && cn < 4)
+            value = cn == 0 ? 0x74100064 : cn == 1 ? jazelleOs : cn == 2 ? jazelleMain : jazelleConfig;
+        else break;
+        if (((opcode >> 12) & 15) == 15)
+            cpsr = (cpsr & 0x0FFFFFFF) | (value & 0xF0000000);
+        else *rd = value;
         return 1;
+    }
+
+    case 15: { // CP15
+        if (id != ARM9) {
+            // Complete ARM11 MRC decode census. c15 is decoded for every
+            // opcode1; other banks require opcode1=0 and the listed fields.
+            bool decoded = cn == 15;
+            if (!cpopc) switch (cn) {
+                case 0: decoded = cm <= 2; break;
+                case 1: case 2: case 3: decoded = cm == 0; break;
+                case 5: case 6: decoded = cm == 0 && cp <= 1; break;
+                case 7: decoded = cm == 4; break;
+                case 9: decoded = cm == 0 && cp == 0; break;
+                case 10: decoded = cm == 0 || cm == 2; break;
+                case 13: decoded = cm == 0 && cp <= 4; break;
+            }
+            if (!decoded) return undefinedInstruction();
+        }
+        if (id != ARM9 && (cpsr & 31) == 0x10 &&
+            !(cpopc == 0 && cn == 13 && cm == 0 && (cp == 2 || cp == 3)))
+            return undefinedInstruction();
+        uint32_t value = core.cp15.readReg(id, cn, cm, cp);
+        if (((opcode >> 12) & 15) == 15)
+            cpsr = (cpsr & 0x0FFFFFFF) | (value & 0xF0000000);
+        else *rd = value;
+        return 1;
+    }
     }
 
     // Catch single reads from invalid coprocessors
@@ -1138,13 +1184,51 @@ int ArmInterp::mcr(uint32_t opcode) { // MCR Pn,<cpopc>,Rd,Cn,Cm,<cp>
     switch (pn) {
     case 10: // VFP11 (single)
         if (id == ARM9) break; // ARM11-exclusive
-        return core.vfp11s[id].writeSingleS(cpopc, rd, cn, cm, cp) ? 1 : unhandledInstruction();
+        if (!core.cp15.coprocessorAllowed(id, pn, (cpsr & 31) == 0x10)) return undefinedInstruction();
+        return core.vfp11s[id].writeSingleS(cpopc, rd, cn, cm, cp) ? 1 : undefinedInstruction();
 
     case 11: // VFP11 (double)
         if (id == ARM9) break; // ARM11-exclusive
-        return core.vfp11s[id].writeSingleD(cpopc, rd, cn, cm, cp) ? 1 : unhandledInstruction();
+        if (!core.cp15.coprocessorAllowed(id, pn, (cpsr & 31) == 0x10)) return undefinedInstruction();
+        return core.vfp11s[id].writeSingleD(cpopc, rd, cn, cm, cp) ? 1 : undefinedInstruction();
+
+    case 14:
+        if (!cpopc && !cn && !cp) {
+            if (cm == 1) {
+                constexpr uint32_t writable = BIT(15) | BIT(12) | 0x3C;
+                debugStatus = (debugStatus & ~writable) | (rd & writable);
+                return 1;
+            }
+            if (cm == 5) { writeDebugData(rd); return 1; }
+        }
+        if (cpopc == 7 && !cm && !cp && cn < 4) {
+            if (cn == 1) jazelleOs = rd & 3;
+            else if (cn == 2) jazelleMain = (jazelleMain & ~1U) | (rd & 1);
+            else if (cn == 3) jazelleConfig = rd;
+            return 1; // JIDR writes are ignored, including from User mode.
+        }
+        break;
 
     case 15: // CP15
+        // Ordinary MPCore register banks require opcode1=0. c15 contains
+        // implementation-specific operations with other opcode1 values.
+        if (id != ARM9 && cpopc && cn != 15) return undefinedInstruction();
+        if (id != ARM9 && cn == 7) {
+            // ARM11 MPCore c7 decode, including undocumented encodings that
+            // complete in the hardware CACHE_OPS census. Reserved encodings
+            // are architectural undefined instructions even in skip mode.
+            static const uint8_t accepted[16] = {
+                0x10, 0, 0, 0, 0, 0xD7, 0x07, 0xFF,
+                0xFF, 0, 0x37, 0xFF, 0, 0, 0x07, 0xFF
+            };
+            if (!(accepted[cm] & BIT(cp))) return undefinedInstruction();
+        }
+        if (id != ARM9 && (cpsr & 31) == 0x10) {
+            bool thread = cpopc == 0 && cn == 13 && cm == 0 && cp == 2;
+            bool barrier = cpopc == 0 && cn == 7 &&
+                ((cm == 5 && cp == 4) || (cm == 10 && (cp == 4 || cp == 5)));
+            if (!thread && !barrier) return undefinedInstruction();
+        }
         core.cp15.writeReg(id, cn, cm, cp, rd);
         return 1;
     }
@@ -1169,11 +1253,13 @@ int ArmInterp::mrrc(uint32_t opcode) { // MRRC Pn,<cpopc>,Rd,Rn,Cm
     switch (pn) {
     case 10: // VFP11 (single)
         if (id == ARM9) break; // ARM11-exclusive
-        return core.vfp11s[id].readDoubleS(cpopc, rd, rn, cm) ? 1 : unhandledInstruction();
+        if (!core.cp15.coprocessorAllowed(id, pn, (cpsr & 31) == 0x10)) return undefinedInstruction();
+        return core.vfp11s[id].readDoubleS(cpopc, rd, rn, cm) ? 1 : undefinedInstruction();
 
     case 11: // VFP11 (double)
         if (id == ARM9) break; // ARM11-exclusive
-        return core.vfp11s[id].readDoubleD(cpopc, rd, rn, cm) ? 1 : unhandledInstruction();
+        if (!core.cp15.coprocessorAllowed(id, pn, (cpsr & 31) == 0x10)) return undefinedInstruction();
+        return core.vfp11s[id].readDoubleD(cpopc, rd, rn, cm) ? 1 : undefinedInstruction();
     }
 
     // Catch double reads from unhandled/invalid coprocessors
@@ -1194,13 +1280,16 @@ int ArmInterp::mcrr(uint32_t opcode) { // MCRR Pn,<cpopc>,Rd,Rn,Cm
 
     // Write a double value to a coprocessor if it exists
     switch (pn) {
+    case 15: return undefinedInstruction(); // No CP15 block-cache operations on either core.
     case 10: // VFP11 (single)
         if (id == ARM9) break; // ARM11-exclusive
-        return core.vfp11s[id].writeDoubleS(cpopc, rd, rn, cm) ? 1 : unhandledInstruction();
+        if (!core.cp15.coprocessorAllowed(id, pn, (cpsr & 31) == 0x10)) return undefinedInstruction();
+        return core.vfp11s[id].writeDoubleS(cpopc, rd, rn, cm) ? 1 : undefinedInstruction();
 
     case 11: // VFP11 (double)
         if (id == ARM9) break; // ARM11-exclusive
-        return core.vfp11s[id].writeDoubleD(cpopc, rd, rn, cm) ? 1 : unhandledInstruction();
+        if (!core.cp15.coprocessorAllowed(id, pn, (cpsr & 31) == 0x10)) return undefinedInstruction();
+        return core.vfp11s[id].writeDoubleD(cpopc, rd, rn, cm) ? 1 : undefinedInstruction();
     }
 
     // Catch double writes to unhandled/invalid coprocessors
@@ -1209,6 +1298,29 @@ int ArmInterp::mcrr(uint32_t opcode) { // MCRR Pn,<cpopc>,Rd,Rn,Cm
     else
         LOG_CRIT("Double write to %s ARM11 core %d coprocessor: CP%d\n", pn == 15 ? "unhandled" : "invalid", id, pn);
     return unhandledInstruction();
+}
+
+void ArmInterp::writeDebugData(uint32_t value) {
+    debugWriteData = value;
+    debugStatus |= BIT(29); // A full wDTR is overwritten; it does not stall.
+    core.interrupts.setInputLevel(33 + 2 * id, false);
+}
+
+int ArmInterp::dtrTransfer(uint32_t opcode, bool load) {
+    uint32_t *base = registers[(opcode >> 16) & 15];
+    uint32_t offset = (opcode & 255) * 4;
+    uint32_t updated = *base + ((opcode & BIT(23)) ? offset : 0U - offset);
+    uint32_t address = (opcode & BIT(24)) ? updated : *base;
+    // The hardware transfers one word even with N=1. Check before touching
+    // memory or wDTR, and commit writeback only after a successful transfer.
+    core.cp15.checkNaturalAlignment(id, address, 4, !load);
+    if (load) writeDebugData(core.cp15.read<uint32_t>(id, address));
+    else core.cp15.write<uint32_t>(id, address, 0); // No debugger has filled rDTR.
+    if (opcode & BIT(21)) {
+        *base = updated;
+        if (((opcode >> 16) & 15) == 15) flushPipeline();
+    }
+    return 1;
 }
 
 int ArmInterp::ldc(uint32_t opcode) { // LDC Pn,Cd,<Address>
@@ -1221,13 +1333,16 @@ int ArmInterp::ldc(uint32_t opcode) { // LDC Pn,Cd,<Address>
 
     // Perform a memory load on a coprocessor if it exists
     switch (pn) {
+    case 14: return dtrTransfer(opcode, true);
     case 10: // VFP11 (single)
         if (id == ARM9) break; // ARM11-exclusive
-        return core.vfp11s[id].loadMemoryS(cpopc, cd, rn, ofs) ? 1 : unhandledInstruction();
+        if (!core.cp15.coprocessorAllowed(id, pn, (cpsr & 31) == 0x10)) return undefinedInstruction();
+        return core.vfp11s[id].loadMemoryS(cpopc, cd, rn, ofs) ? 1 : undefinedInstruction();
 
     case 11: // VFP11 (double)
         if (id == ARM9) break; // ARM11-exclusive
-        return core.vfp11s[id].loadMemoryD(cpopc, cd, rn, ofs) ? 1 : unhandledInstruction();
+        if (!core.cp15.coprocessorAllowed(id, pn, (cpsr & 31) == 0x10)) return undefinedInstruction();
+        return core.vfp11s[id].loadMemoryD(cpopc, cd, rn, ofs) ? 1 : undefinedInstruction();
     }
 
     // Catch memory loads to unhandled/invalid coprocessors
@@ -1248,13 +1363,16 @@ int ArmInterp::stc(uint32_t opcode) { // STC Pn,Cd,<Address>
 
     // Perform a memory store on a coprocessor if it exists
     switch (pn) {
+    case 14: return dtrTransfer(opcode, false);
     case 10: // VFP11 (single)
         if (id == ARM9) break; // ARM11-exclusive
-        return core.vfp11s[id].storeMemoryS(cpopc, cd, rn, ofs) ? 1 : unhandledInstruction();
+        if (!core.cp15.coprocessorAllowed(id, pn, (cpsr & 31) == 0x10)) return undefinedInstruction();
+        return core.vfp11s[id].storeMemoryS(cpopc, cd, rn, ofs) ? 1 : undefinedInstruction();
 
     case 11: // VFP11 (double)
         if (id == ARM9) break; // ARM11-exclusive
-        return core.vfp11s[id].storeMemoryD(cpopc, cd, rn, ofs) ? 1 : unhandledInstruction();
+        if (!core.cp15.coprocessorAllowed(id, pn, (cpsr & 31) == 0x10)) return undefinedInstruction();
+        return core.vfp11s[id].storeMemoryD(cpopc, cd, rn, ofs) ? 1 : undefinedInstruction();
     }
 
     // Catch memory stores from unhandled/invalid coprocessors
@@ -1278,11 +1396,13 @@ int ArmInterp::cdp(uint32_t opcode) { // CDP Pn,<cpopc>,Cd,Cn,Cm,<cp>
     switch (pn) {
     case 10: // VFP11 (single)
         if (id == ARM9) break; // ARM11-exclusive
-        return core.vfp11s[id].dataOperS(cpopc, cd, cn, cm, cp) ? 1 : unhandledInstruction();
+        if (!core.cp15.coprocessorAllowed(id, pn, (cpsr & 31) == 0x10)) return undefinedInstruction();
+        return core.vfp11s[id].dataOperS(cpopc, cd, cn, cm, cp) ? 1 : undefinedInstruction();
 
     case 11: // VFP11 (double)
         if (id == ARM9) break; // ARM11-exclusive
-        return core.vfp11s[id].dataOperD(cpopc, cd, cn, cm, cp) ? 1 : unhandledInstruction();
+        if (!core.cp15.coprocessorAllowed(id, pn, (cpsr & 31) == 0x10)) return undefinedInstruction();
+        return core.vfp11s[id].dataOperD(cpopc, cd, cn, cm, cp) ? 1 : undefinedInstruction();
     }
 
     // Catch data operations on unhandled/invalid coprocessors
@@ -1298,8 +1418,14 @@ int ArmInterp::swpb(uint32_t opcode) { // SWPB Rd,Rm,[Rn]
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[opcode & 0xF];
     uint32_t op2 = *registers[(opcode >> 16) & 0xF];
-    *op0 = core.cp15.read<uint8_t>(id, op2);
-    core.cp15.write<uint8_t>(id, op2, op1);
+    try {
+        uint32_t value = core.cp15.read<uint8_t>(id, op2);
+        core.cp15.write<uint8_t>(id, op2, op1);
+        *op0 = value;
+    } catch (ArmMemoryFault& fault) {
+        if (id != ARM9) fault.write = true; // MPCore reports all SWP aborts as writes.
+        throw;
+    }
     return 2;
 }
 
@@ -1308,8 +1434,16 @@ int ArmInterp::swp(uint32_t opcode) { // SWP Rd,Rm,[Rn]
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[opcode & 0xF];
     uint32_t op2 = *registers[(opcode >> 16) & 0xF];
-    *op0 = core.cp15.read<uint32_t>(id, op2);
-    core.cp15.write<uint32_t>(id, op2, op1);
+    try {
+        // Synchronization alignment applies even with A=0, U=1.
+        core.cp15.checkNaturalAlignment(id, op2, 4, false);
+        uint32_t value = core.cp15.read<uint32_t>(id, op2);
+        core.cp15.write<uint32_t>(id, op2, op1);
+        *op0 = value;
+    } catch (ArmMemoryFault& fault) {
+        if (id != ARM9) fault.write = true;
+        throw;
+    }
 
     // Rotate misaligned reads on ARM9
     if (id == ARM9 && (op2 & 0x3)) {
@@ -1319,13 +1453,31 @@ int ArmInterp::swp(uint32_t opcode) { // SWP Rd,Rm,[Rn]
     return 2;
 }
 
+void ArmInterp::reserveExclusive(uint32_t address, unsigned size) {
+    excAddress = core.cp15.exclusiveAddress(id, address, false, &excPolicy);
+    excSize = size;
+    exclusive = true;
+}
+
+bool ArmInterp::consumeExclusive(uint32_t address, unsigned size) {
+    uint32_t physical = core.cp15.exclusiveAddress(id, address, true);
+    // ARMv6 permits a store wholly covered by the tagged access. MPCore uses
+    // that access's range, rather than requiring identical address/size. Every
+    // nonfaulting STREX attempt opens the local monitor (DDI0360F Figure 8-1).
+    bool pass = exclusive && physical >= excAddress &&
+        uint64_t(physical) + size <= uint64_t(excAddress) + excSize;
+    exclusive = false;
+    return pass;
+}
+
 int ArmInterp::ldrexb(uint32_t opcode) { // LDREXB Rd,[Rn]
     // Load byte exclusively
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
-    excValue = *op0 = core.cp15.read<uint8_t>(id, excAddress = op1);
-    exclusive = true;
+    uint32_t value = core.cp15.read<uint8_t>(id, op1);
+    reserveExclusive(op1, 1);
+    *op0 = value;
 
     // Handle pipelining and THUMB switching
     if (op0 != registers[15]) return 1;
@@ -1335,28 +1487,26 @@ int ArmInterp::ldrexb(uint32_t opcode) { // LDREXB Rd,[Rn]
 }
 
 int ArmInterp::strexb(uint32_t opcode) { // STREXB Rd,Rm,[Rn]
-    // Store byte exclusively, passing if the data is loaded and unchanged
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    // Store byte exclusively if the monitor still covers this physical range
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[opcode & 0xF];
     uint32_t op2 = *registers[(opcode >> 16) & 0xF];
-    if (*op0 = !exclusive || excAddress != op2 || excValue != core.cp15.read<uint8_t>(id, op2)) return 1;
+    if (!consumeExclusive(op2, 1)) { *op0 = 1; return 1; }
     core.cp15.write<uint8_t>(id, op2, op1);
-
-    // Update exclusive states on all cores
-    for (int i = 0; i < MAX_CPUS - 1; i++)
-        if (core.arms[i].exclusive && core.arms[i].excAddress == op2)
-            core.arms[i].exclusive = false;
+    *op0 = 0;
     return 1;
 }
 
 int ArmInterp::ldrexh(uint32_t opcode) { // LDREXH Rd,[Rn]
     // Load half-word exclusively
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
-    excValue = *op0 = core.cp15.read<uint16_t>(id, excAddress = op1);
-    exclusive = true;
+    core.cp15.checkNaturalAlignment(id, op1, 2, false);
+    uint32_t value = core.cp15.read<uint16_t>(id, op1);
+    reserveExclusive(op1, 2);
+    *op0 = value;
 
     // Handle pipelining
     if (op0 != registers[15]) return 1;
@@ -1365,28 +1515,27 @@ int ArmInterp::ldrexh(uint32_t opcode) { // LDREXH Rd,[Rn]
 }
 
 int ArmInterp::strexh(uint32_t opcode) { // STREXH Rd,Rm,[Rn]
-    // Store half-word exclusively, passing if the data is loaded and unchanged
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    // Store half-word exclusively if the monitor still covers this physical range
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[opcode & 0xF];
     uint32_t op2 = *registers[(opcode >> 16) & 0xF];
-    if (*op0 = !exclusive || excAddress != op2 || excValue != core.cp15.read<uint16_t>(id, op2)) return 1;
+    core.cp15.checkNaturalAlignment(id, op2, 2, true);
+    if (!consumeExclusive(op2, 2)) { *op0 = 1; return 1; }
     core.cp15.write<uint16_t>(id, op2, op1);
-
-    // Update exclusive states on all cores
-    for (int i = 0; i < MAX_CPUS - 1; i++)
-        if (core.arms[i].exclusive && core.arms[i].excAddress == op2)
-            core.arms[i].exclusive = false;
+    *op0 = 0;
     return 1;
 }
 
 int ArmInterp::ldrex(uint32_t opcode) { // LDREX Rd,[Rn]
     // Load word exclusively
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
-    excValue = *op0 = core.cp15.read<uint32_t>(id, excAddress = op1);
-    exclusive = true;
+    core.cp15.checkNaturalAlignment(id, op1, 4, false);
+    uint32_t value = core.cp15.read<uint32_t>(id, op1);
+    reserveExclusive(op1, 4);
+    *op0 = value;
 
     // Handle pipelining and THUMB switching
     if (op0 != registers[15]) return 1;
@@ -1396,49 +1545,46 @@ int ArmInterp::ldrex(uint32_t opcode) { // LDREX Rd,[Rn]
 }
 
 int ArmInterp::strex(uint32_t opcode) { // STREX Rd,Rm,[Rn]
-    // Store word exclusively, passing if the data is loaded and unchanged
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    // Store word exclusively if the monitor still covers this physical range
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
     uint32_t op1 = *registers[opcode & 0xF];
     uint32_t op2 = *registers[(opcode >> 16) & 0xF];
-    if (*op0 = !exclusive || excAddress != op2 || excValue != core.cp15.read<uint32_t>(id, op2)) return 1;
+    core.cp15.checkNaturalAlignment(id, op2, 4, true);
+    if (!consumeExclusive(op2, 4)) { *op0 = 1; return 1; }
     core.cp15.write<uint32_t>(id, op2, op1);
-
-    // Update exclusive states on all cores
-    for (int i = 0; i < MAX_CPUS - 1; i++)
-        if (core.arms[i].exclusive && core.arms[i].excAddress == op2)
-            core.arms[i].exclusive = false;
+    *op0 = 0;
     return 1;
 }
 
 int ArmInterp::ldrexd(uint32_t opcode) { // LDREXD Rd,[Rn]
     // Load double words exclusively
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
-    uint32_t *op0 = registers[(opcode >> 12) & 0xF];
-    if (op0 == registers[15]) return 1;
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
+    unsigned rd = (opcode >> 12) & 15;
+    if (rd & 1) return undefinedInstruction();
     uint32_t op1 = *registers[(opcode >> 16) & 0xF];
-    excValue = op0[0] = core.cp15.read<uint32_t>(id, excAddress = op1);
-    excValue |= uint64_t(op0[1] = core.cp15.read<uint32_t>(id, op1 + 4)) << 32;
-    exclusive = true;
+    core.cp15.checkNaturalAlignment(id, op1, 8, false);
+    uint32_t low = core.cp15.read<uint32_t>(id, op1);
+    uint32_t high = core.cp15.read<uint32_t>(id, op1 + 4);
+    reserveExclusive(op1, 8);
+    *registers[rd] = low;
+    if (rd != 14) *registers[rd + 1] = high;
     return 2;
 }
 
 int ArmInterp::strexd(uint32_t opcode) { // STREXD Rd,Rm,[Rn]
-    // Store double words exclusively, passing if the data is loaded and unchanged
-    if (id == ARM9) return unkArm(opcode); // ARM11-exclusive
+    // Store double words exclusively if the monitor still covers this physical range
+    if (id == ARM9) return undefinedInstruction(); // Not implemented by ARMv5TE.
+    unsigned rm = opcode & 15;
+    if (rm & 1) return undefinedInstruction();
     uint32_t *op0 = registers[(opcode >> 12) & 0xF];
-    uint32_t *op1 = registers[opcode & 0xF];
-    if (op1 == registers[15]) return 1;
+    uint32_t low = *registers[rm], high = *registers[rm + 1];
     uint32_t op2 = *registers[(opcode >> 16) & 0xF];
-    if (*op0 = !exclusive || excAddress != op2 || excValue != (core.cp15.read<uint32_t>(id, op2)
-        | (uint64_t(core.cp15.read<uint32_t>(id, op2 + 4)) << 32))) return 1;
-    core.cp15.write<uint32_t>(id, op2, op1[0]);
-    core.cp15.write<uint32_t>(id, op2 + 4, op1[1]);
-
-    // Update exclusive states on all cores
-    for (int i = 0; i < MAX_CPUS - 1; i++)
-        if (core.arms[i].exclusive && core.arms[i].excAddress == op2)
-            core.arms[i].exclusive = false;
+    core.cp15.checkNaturalAlignment(id, op2, 8, true);
+    if (!consumeExclusive(op2, 8)) { *op0 = 1; return 1; }
+    core.cp15.write<uint32_t>(id, op2, low);
+    core.cp15.write<uint32_t>(id, op2 + 4, high);
+    *op0 = 0;
     return 2;
 }
 

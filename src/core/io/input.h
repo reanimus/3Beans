@@ -25,8 +25,24 @@ class Core;
 
 class Input {
 public:
+    enum GpioBank { GPIO2, GPIO3 };
     Input(Core &core): core(core) {}
     void reset();
+
+    // GPIO0 is input-only. GPIO2/3 have separate input and output latches;
+    // the two additional single-bit output registers are kept separately.
+    uint16_t readGpioData0() const { return 1 | (touchActive ? 0 : 2); }
+    uint16_t readGpioData(GpioBank bank) const { return (gpioInputs[bank] & ~gpioDirections[bank]) | (gpioOutputs[bank] & gpioDirections[bank]); }
+    uint16_t readGpioDirection(GpioBank bank) const { return gpioDirections[bank]; }
+    uint16_t readGpioEdge(GpioBank bank) const { return gpioEdges[bank]; }
+    uint16_t readGpioEnable(GpioBank bank) const { return gpioEnables[bank]; }
+    uint16_t readGpioFixedOutput(unsigned i) const { return gpioFixedOutputs[i]; }
+    void setGpioInput(GpioBank bank, uint16_t mask, uint16_t value);
+    void writeGpioData(GpioBank bank, uint16_t mask, uint16_t value);
+    void writeGpioDirection(GpioBank bank, uint16_t mask, uint16_t value);
+    void writeGpioEdge(GpioBank bank, uint16_t mask, uint16_t value);
+    void writeGpioEnable(GpioBank bank, uint16_t mask, uint16_t value);
+    void writeGpioFixedOutput(unsigned i, uint16_t mask, uint16_t value);
 
     void pressKey(int key);
     void releaseKey(int key);
@@ -37,6 +53,9 @@ public:
     void pressHome();
     void releaseHome();
     void updateHome();
+    void setScriptPower(bool pressed);
+    void powerPress();
+    void powerHold();
 
     uint32_t readSpiFifoCnt() { return spiFifoCnt; }
     uint32_t readSpiFifoSelect() { return spiFifoSelect; }
@@ -61,9 +80,17 @@ public:
 
 private:
     Core &core;
+    // Unconnected inputs follow the published post-boot values; MCU idle is
+    // high rather than the pending-event low in GBATEK's boot snapshot.
+    uint16_t gpioInputs[2] = {0x2, 0xFFB};
+    uint16_t gpioOutputs[2] = {}, gpioDirections[2] = {};
+    uint16_t gpioEdges[2] = {}, gpioEnables[2] = {};
+    uint16_t gpioFixedOutputs[2] = {};
+    static uint16_t gpioMask(GpioBank bank) { return bank == GPIO2 ? 3 : 0xFFF; }
     uint8_t homeState = 0;
     uint16_t scriptKeys = 0;
     bool hostHome = false, scriptHome = false;
+    bool scriptPower = false;
     bool scriptTouch = false, scriptStick = false;
     int hostTouchX = 0, hostTouchY = 0, hostStickX = 0, hostStickY = 0;
     bool hostTouch = false;
@@ -78,6 +105,7 @@ private:
     uint32_t spiTotal = 0;
     uint8_t spiIndex = 0;
     uint8_t spiPage = 0;
+    uint8_t codecTouchControl = 0; // Page 103, register 38: touchscreen enable bit 7.
 
     uint32_t spiFifoCnt = 0;
     uint32_t spiFifoSelect = 0;

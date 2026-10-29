@@ -22,9 +22,14 @@
 
 I2c::I2c(Core &core): core(core) {
     // Try to load MCU RAM data from a file
-    if (FILE *file = fopen((core.bootConfig.stateDirectory + "/mcu_ram.bin").c_str(), "rb")) {
-        fread(mcuRamData, sizeof(uint8_t), sizeof(mcuRamData), file);
-        fclose(file);
+    std::unique_ptr<FILE, decltype(&fclose)> file(
+        fopen((core.bootConfig.stateDirectory + "/mcu_ram.bin").c_str(), "rb"), &fclose);
+    if (file) {
+        if (core.bootConfig.storage)
+            core.bootConfig.storage->read(core.bootConfig.stateDirectory + "/mcu_ram.bin", file.get(), 0, mcuRamData, sizeof(mcuRamData));
+        else fread(mcuRamData, sizeof(uint8_t), sizeof(mcuRamData), file.get());
+    } else if (core.bootConfig.storage) {
+        core.bootConfig.storage->read(core.bootConfig.stateDirectory + "/mcu_ram.bin", nullptr, 0, mcuRamData, sizeof(mcuRamData));
     }
 }
 
@@ -41,12 +46,13 @@ void I2c::reset() {
     memset(i2cBusData, 0, sizeof(i2cBusData));
     memset(i2cBusCnt, 0, sizeof(i2cBusCnt));
     mcuIrqFlags = mcuIrqMask = mcuRamIdx = 0;
+    mcuPowerRequest = 0;
     mcuInc = false;
 }
 
 void I2c::updateMcuRam() {
     // Update the MCU RAM file if its data changed
-    if (!ramDirty) return;
+    if (!ramDirty || core.bootConfig.storage) return;
     if (FILE *file = fopen((core.bootConfig.stateDirectory + "/mcu_ram.bin").c_str(), "wb")) {
         LOG_INFO("Writing updated MCU RAM file to disk\n");
         fwrite(mcuRamData, sizeof(uint8_t), sizeof(mcuRamData), file);
@@ -56,9 +62,14 @@ void I2c::updateMcuRam() {
 }
 
 void I2c::mcuInterrupt(uint32_t mask) {
-    // Set MCU interrupt flags and trigger if a set flag is enabled
-    if ((mcuIrqFlags |= mask) & ~mcuIrqMask)
-        core.interrupts.sendInterrupt(ARM11, 0x71);
+    mcuIrqFlags |= mask;
+    updateMcuIrq();
+}
+
+void I2c::updateMcuIrq() {
+    // The MCU's active-low output feeds GPIO3.9. GPIO configuration decides
+    // whether a transition becomes an interrupt, independently of GIC masks.
+    core.input.setGpioInput(Input::GPIO3, BIT(9), (mcuIrqFlags & ~mcuIrqMask) ? 0 : BIT(9));
 }
 
 void I2c::resetLcd() {
@@ -114,7 +125,7 @@ uint8_t I2c::readMcu() {
 
     default:
         // Catch reads from unknown MCU registers
-        LOG_WARN("Unknown I2C MCU read from register 0x%X\n", address);
+        core.unknownRegister("I2C", accessCpu, 0x014A0000 | address, 1, false);
         return 0;
     }
 }
@@ -144,7 +155,7 @@ void I2c::writeMcu(uint8_t value) {
 
     default:
         // Catch writes to unknown MCU registers
-        LOG_WARN("Unknown I2C MCU write to register 0x%X\n", address);
+        core.unknownRegister("I2C", accessCpu, 0x014A0000 | address, 1, true, value);
         return;
     }
 }
@@ -152,7 +163,8 @@ void I2c::writeMcu(uint8_t value) {
 uint8_t I2c::readMcuIrqFlags(int i) {
     // Read MCU interrupt flags and clear them
     uint8_t value = mcuIrqFlags >> (i << 3);
-    mcuIrqFlags &= ~(0xFF << (i << 3));
+    mcuIrqFlags &= ~(0xFFU << (i << 3));
+    updateMcuIrq();
     return value;
 }
 
@@ -189,15 +201,16 @@ uint8_t I2c::readMcuRamData() {
 
 void I2c::writeMcuIrqMask(int i, uint8_t value) {
     // Write part of the MCU interrupt mask
-    mcuIrqMask = (mcuIrqMask & ~(0xFF << (i << 3))) | (value << (i << 3));
+    mcuIrqMask = (mcuIrqMask & ~(0xFFU << (i << 3))) | (uint32_t(value) << (i << 3));
     mcuInterrupt(0);
 }
 
 void I2c::writeMcuPowerCnt(uint8_t value) {
-    // Trigger a system reboot if bit 2 is set
-    // TODO: handle bits other than 2
-    if (value & BIT(2))
-        core.schedule(REBOOT_SYSTEM, 0);
+    // Bits 0/1/2 request power-off/full reboot/normal reboot. Preserve
+    // the raw command for automation; do not destroy the core in an I/O handler.
+    if ((value & 7) && !mcuPowerRequest) mcuPowerRequest = value;
+    else if (value & 0xF8)
+        LOG_WARN("Unhandled MCU power control bits: 0x%X\n", value & 0xF8);
 }
 
 void I2c::writeMcuLcdPower(uint8_t value) {
@@ -226,7 +239,9 @@ uint8_t I2c::readLcd(int i) {
                 (mcuLcdState & BIT(7)) && (panel.power & BIT(4));
         case 0xFE: return panel.reset;
         case 0xFF: return 1; // Model a revision-1 controller on each panel.
-        default: return 0;
+        default:
+            core.unknownRegister("I2C", accessCpu, 0x01000000 | ((0x2C + i * 2) << 16) | uint8_t(panel.readAddr - 1), 1, false);
+            return 0;
     }
 }
 
@@ -247,7 +262,9 @@ void I2c::writeLcd(int i, uint8_t value) {
         case 0x01: panel.power = value & 0x11; break;
         case 0x60: panel.status = value & 1; break;
         case 0xFE: panel.reset = value; break;
-        default: break;
+        default:
+            core.unknownRegister("I2C", accessCpu, 0x01000000 | ((0x2C + i * 2) << 16) | address, 1, true, value);
+            break;
     }
 }
 
@@ -260,13 +277,15 @@ void I2c::writeMcuRamData(uint8_t value) {
     // Write to indexed MCU RAM data and increment if within bounds
     if (mcuRamIdx >= 0xC8) return;
     mcuRamData[mcuRamIdx++] = value;
-    ramDirty = true;
+    if (core.bootConfig.storage)
+        core.bootConfig.storage->write(core.bootConfig.stateDirectory + "/mcu_ram.bin", nullptr, 0, mcuRamData, sizeof(mcuRamData));
+    else ramDirty = true;
 }
 
 uint8_t I2c::readCam(int i) {
     // Increment the camera address and stub reads for now
     uint16_t address = regAddrs[i / 2]++;
-    LOG_WARN("Unknown I2C camera %d read from register 0x%X\n", i, address);
+    core.unknownRegister("I2C", accessCpu, ((i / 2) << 24) | ((devAddrs[i / 2] & 0xFE) << 16) | address, 1, false);
     return 0xFF;
 }
 
@@ -284,7 +303,7 @@ void I2c::writeCam(int i, uint8_t value) {
 
     // Increment the camera address and stub writes for now
     uint16_t address = regAddrs[j]++;
-    LOG_WARN("Unknown I2C camera %d write to register 0x%X\n", i, address);
+    core.unknownRegister("I2C", accessCpu, (j << 24) | ((devAddrs[j] & 0xFE) << 16) | address, 1, true, value);
 }
 
 void I2c::writeBusData(int i, uint8_t value) {
@@ -292,7 +311,8 @@ void I2c::writeBusData(int i, uint8_t value) {
     i2cBusData[i] = value;
 }
 
-void I2c::writeBusCnt(int i, uint8_t value) {
+void I2c::writeBusCnt(int i, uint8_t value, CpuId cpu) {
+    accessCpu = cpu;
     // Write to one of the I2C_BUS_CNT registers and check some bits
     i2cBusCnt[i] = value & 0x7F;
     if (~value & BIT(7)) return; // Enable
@@ -316,7 +336,7 @@ void I2c::writeBusCnt(int i, uint8_t value) {
 
         default:
             // Catch reads from unknown devices
-            LOG_WARN("Unknown I2C bus %d read from device 0x%X\n", i, devAddrs[i]);
+            core.unknownRegister("I2C-device", accessCpu, (i << 24) | ((devAddrs[i] & 0xFE) << 16), 1, false);
             i2cBusData[i] = 0;
             return;
         }
@@ -342,7 +362,7 @@ void I2c::writeBusCnt(int i, uint8_t value) {
 
     default:
         // Catch writes to unknown devices
-        LOG_WARN("Unknown I2C bus %d write to device 0x%X\n", i, devAddrs[i]);
+        core.unknownRegister("I2C-device", accessCpu, (i << 24) | ((devAddrs[i] & 0xFE) << 16), 1, true, i2cBusData[i]);
         return;
     }
 }

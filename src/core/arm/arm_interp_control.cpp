@@ -103,6 +103,18 @@ int ArmInterp::bx(uint32_t opcode) { // BX Rn
     return 3;
 }
 
+int ArmInterp::bxj(uint32_t opcode) {
+    // Like BX/BLX, MPCore ignores the SBO fields at bits 19:8.
+    if (id == ARM9) return undefinedInstruction();
+    // JE=0 selects BX. Executing Jazelle bytecode/handlers with JE=1 remains
+    // unimplemented; do not silently use BX after accepting a JE write.
+    if (jazelleMain & 1) {
+        LOG_CRIT("Unhandled ARM11 core %d Jazelle-enabled BXJ\n", id);
+        return unhandledInstruction();
+    }
+    return bx(opcode);
+}
+
 int ArmInterp::blxReg(uint32_t opcode) { // BLX Rn
     // Branch to address with link and switch to THUMB if bit 0 is set
     uint32_t op0 = *registers[opcode & 0xF];
@@ -153,23 +165,42 @@ int ArmInterp::bkpt(uint32_t opcode) { // BKPT
         LOG_INFO("Triggering ARM9 software breakpoint\n");
     else
         LOG_INFO("Triggering ARM11 core %d software breakpoint\n", id);
-    *registers[15] -= 4;
+    core.cp15.recordFault(id, 0, 2, true); // Instruction debug event; data fault registers are untouched.
+    *registers[15] -= (cpsr & BIT(5)) ? 2 : 4; // Prefetch-abort LR is instruction + 4 in either state.
     return exception(0x0C);
 }
 
 int ArmInterp::pld(uint32_t opcode) { // PLD address
-    // Ignore hints that an address will be accessed soon
+    uint32_t offset = opcode & 0xFFF;
+    if (opcode & BIT(25)) {
+        uint32_t value = *registers[opcode & 15];
+        unsigned shift = (opcode >> 7) & 31;
+        switch ((opcode >> 5) & 3) {
+        case 0: offset = value << shift; break;
+        case 1: offset = shift ? value >> shift : 0; break;
+        case 2:
+            if (!shift) shift = 32;
+            offset = shift == 32 ? 0 : value >> shift;
+            if (value & BIT(31)) offset |= ~uint32_t(0) << (32-shift);
+            break;
+        case 3: offset = shift ? ROR32(value,shift) : ((cpsr & BIT(29)) << 2) | (value >> 1); break;
+        }
+    }
+    uint32_t base = *registers[(opcode >> 16) & 15];
+    core.cp15.prefetchData(id,base + ((opcode & BIT(23)) ? offset : 0U-offset));
     return 1;
 }
 
 int ArmInterp::cps(uint32_t opcode) { // CPS[IE/ID] AIF,#mode
+    // CPS is a no-op in User mode (DDI 0100I A4.1.16).
+    if ((cpsr & 0x1F) == 0x10) return 1;
     // Optionally enable or disable interrupt flags
     if (opcode & BIT(19)) {
         if (opcode & BIT(18)) { // ID
-            cpsr |= (opcode & 0xE0);
+            cpsr |= (opcode & 0x1C0);
         }
         else { // IE
-            cpsr &= ~(opcode & 0xE0);
+            cpsr &= ~(opcode & 0x1C0);
             core.interrupts.checkInterrupt(id);
         }
     }
@@ -180,103 +211,102 @@ int ArmInterp::cps(uint32_t opcode) { // CPS[IE/ID] AIF,#mode
     return 1;
 }
 
-int ArmInterp::srs(uint32_t opcode) { // SRS[DA/IA/DB/IB] sp!,#mode
-    // Get the stack pointer for the specified CPU mode
-    uint32_t *op0;
-    switch (opcode & 0x1F) {
-        case 0x11: op0 = &registersFiq[5]; break; // FIQ
-        case 0x12: op0 = &registersIrq[0]; break; // IRQ
-        case 0x13: op0 = &registersSvc[0]; break; // Supervisor
-        case 0x17: op0 = &registersAbt[0]; break; // Abort
-        case 0x1B: op0 = &registersUnd[0]; break; // Undefined
-        default: op0 = &registersUsr[13]; break; // User/System
+int ArmInterp::cpsT(uint16_t opcode) {
+    if ((opcode & ~BIT(3)) == 0xB650) { // SETEND LE/BE
+        if (id == ARM9) return undefinedInstruction();
+        cpsr = (cpsr & ~BIT(9)) | ((opcode & BIT(3)) << 6);
+        return 1;
     }
 
-    // Store return state based on the addressing mode
-    switch ((opcode >> 23) & 0x3) {
-    case 0x0: // DA
-        core.cp15.write<uint32_t>(id, *op0 - 4, *registers[14]);
-        core.cp15.write<uint32_t>(id, *op0 - 0, spsr ? *spsr : 0);
-        if (opcode & BIT(21)) *op0 -= 8; // Writeback
-        return 1;
+    // This lookup slot also contains SETEND and reserved encodings. MPCore
+    // ignores CPS bit 3; Thumb has no mode-changing CPS form.
+    if ((opcode & 0xFFE0) != 0xB660) return unkThumb(opcode);
+    if (id == ARM9) return undefinedInstruction();
+    return cps(0xF1080000 | ((opcode & 0x10) << 14) | ((opcode & 7) << 6));
+}
 
-    case 0x1: // IA
-        core.cp15.write<uint32_t>(id, *op0 + 0, *registers[14]);
-        core.cp15.write<uint32_t>(id, *op0 + 4, spsr ? *spsr : 0);
-        if (opcode & BIT(21)) *op0 += 8; // Writeback
-        return 1;
-
-    case 0x2: // DB
-        core.cp15.write<uint32_t>(id, *op0 - 8, *registers[14]);
-        core.cp15.write<uint32_t>(id, *op0 - 4, spsr ? *spsr : 0);
-        if (opcode & BIT(21)) *op0 -= 8; // Writeback
-        return 1;
-
-    case 0x3: // IB
-        core.cp15.write<uint32_t>(id, *op0 + 4, *registers[14]);
-        core.cp15.write<uint32_t>(id, *op0 + 8, spsr ? *spsr : 0);
-        if (opcode & BIT(21)) *op0 += 8; // Writeback
-        return 1;
+int ArmInterp::hintsT(uint16_t opcode) {
+    // MPCore implements these three Thumb extensions, confirmed by the
+    // timed hardware captures. BF00/BF10 and other BFxx slots are Undefined.
+    if (id == ARM9) return undefinedInstruction();
+    switch (opcode) {
+        case 0xBF20: return wfe(opcode);
+        case 0xBF30: return wfi(opcode);
+        case 0xBF40: return sev(opcode);
+        default: return undefinedInstruction();
     }
 }
 
-int ArmInterp::rfe(uint32_t opcode) { // RFE[DA/IA/DB/IB] Rn!
-    // Return from exception based on the addressing mode
-    uint32_t *op0 = registers[(opcode >> 16) & 0xF];
-    switch ((opcode >> 23) & 0x3) {
-    case 0x0: // DA
-        *registers[15] = core.cp15.read<uint32_t>(id, *op0 - 4);
-        setCpsr(core.cp15.read<uint32_t>(id, *op0 - 0));
-        if (opcode & BIT(21)) *op0 -= 8; // Writeback
-        break;
-
-    case 0x1: // IA
-        *registers[15] = core.cp15.read<uint32_t>(id, *op0 + 0);
-        setCpsr(core.cp15.read<uint32_t>(id, *op0 + 4));
-        if (opcode & BIT(21)) *op0 += 8; // Writeback
-        break;
-
-    case 0x2: // DB
-        *registers[15] = core.cp15.read<uint32_t>(id, *op0 - 8);
-        setCpsr(core.cp15.read<uint32_t>(id, *op0 - 4));
-        if (opcode & BIT(21)) *op0 -= 8; // Writeback
-        break;
-
-    case 0x3: // IB
-        *registers[15] = core.cp15.read<uint32_t>(id, *op0 + 4);
-        setCpsr(core.cp15.read<uint32_t>(id, *op0 + 8));
-        if (opcode & BIT(21)) *op0 += 8; // Writeback
-        break;
+int ArmInterp::srs(uint32_t opcode) { // SRS[DA/IA/DB/IB] sp!,#mode
+    // There is no return state in User/System mode. MPCore raises Undefined
+    // instead of exposing another mode's banked SP or storing a fabricated SPSR.
+    if (!spsr) return undefinedInstruction();
+    uint32_t *stack;
+    switch (opcode & 0x1F) {
+        case 0x11: stack = &registersFiq[5]; break;
+        case 0x12: stack = &registersIrq[0]; break;
+        case 0x13: stack = &registersSvc[0]; break;
+        case 0x17: stack = &registersAbt[0]; break;
+        case 0x1B: stack = &registersUnd[0]; break;
+        default: stack = &registersUsr[13]; break;
     }
+    static const int offsets[] = {-4, 0, -8, 4};
+    uint32_t base = *stack, address = base + offsets[(opcode >> 23) & 3];
+    core.cp15.checkNaturalAlignment(id, address, 4, true);
+    uint32_t link = *registers[14], saved = *spsr;
+    core.cp15.write<uint32_t>(id, address, link);
+    core.cp15.write<uint32_t>(id, address + 4, saved);
+    if (opcode & BIT(21)) *stack = base + ((opcode & BIT(23)) ? 8 : -8);
+    return 1;
+}
 
-    // Handle pipelining
+int ArmInterp::rfe(uint32_t opcode) { // RFE[DA/IA/DB/IB] Rn!
+    // An unprivileged instruction cannot restore privileged CPSR state.
+    if ((cpsr & 31) == 0x10) return undefinedInstruction();
+    uint32_t *baseRegister = registers[(opcode >> 16) & 0xF];
+    static const int offsets[] = {-4, 0, -8, 4};
+    uint32_t base = *baseRegister, address = base + offsets[(opcode >> 23) & 3];
+    core.cp15.checkNaturalAlignment(id, address, 4, false);
+    // Read both words in the source mode/endianness before changing execution
+    // state. Writeback belongs to the original bank even across a mode change.
+    uint32_t target = core.cp15.read<uint32_t>(id, address);
+    uint32_t saved = core.cp15.read<uint32_t>(id, address + 4);
+    if (opcode & BIT(21)) *baseRegister = base + ((opcode & BIT(23)) ? 8 : -8);
+    setCpsr(saved | BIT(4)); // The mode's M[4] bit cannot be cleared on MPCore.
+    *registers[15] = target;
+    sev(0);
     flushPipeline();
     return 1;
 }
 
+void ArmInterp::restoreSpsr() {
+    if (spsr) setCpsr(*spsr);
+    // ARM11 hardware emits an event on instructions restoring CPSR with PC.
+    if (id != ARM9) sev(0);
+}
+
 int ArmInterp::wfi(uint32_t opcode) {
     // Halt the CPU until an interrupt occurs
-    core.interrupts.halt(id);
+    if (!pendingAbort || abortDelay || (cpsr & BIT(8))) core.interrupts.halt(id);
     return 1;
 }
 
 int ArmInterp::wfe(uint32_t opcode) {
     // Halt the CPU until the event flag is set or an interrupt occurs
-    if (!event)
+    if (!event && (!pendingAbort || abortDelay || (cpsr & BIT(8))))
         core.interrupts.halt(id, 1);
     event = false;
     return 1;
 }
 
 int ArmInterp::sev(uint32_t opcode) {
-    // Set the event flag for other CPUs or unhalt them if already waiting
-    uint8_t cores = ~BIT(id) & 0xF;
+    // SEV includes the issuing core. Waking from sleep leaves the event pending.
+    uint8_t cores = 0xF;
     for (int i = 0; cores >> i; i++) {
         if (~cores & BIT(i)) continue;
+        core.arms[i].event = true;
         if (core.arms[i].halted & BIT(1))
             core.arms[i].unhalt(BIT(1));
-        else
-            core.arms[i].event = true;
     }
     return 1;
 }
@@ -302,7 +332,7 @@ int ArmInterp::blxRegT(uint16_t opcode) { // BLX Rs
 
 int ArmInterp::beqT(uint16_t opcode) { // BEQ label
     // Branch to offset if equal (THUMB)
-    int32_t op0 = (int8_t)opcode << 1;
+    int32_t op0 = int8_t(opcode) * 2;
     if (~cpsr & BIT(30)) return 1;
     *registers[15] += op0;
     flushPipeline();
@@ -311,7 +341,7 @@ int ArmInterp::beqT(uint16_t opcode) { // BEQ label
 
 int ArmInterp::bneT(uint16_t opcode) { // BNE label
     // Branch to offset if not equal (THUMB)
-    int32_t op0 = (int8_t)opcode << 1;
+    int32_t op0 = int8_t(opcode) * 2;
     if (cpsr & BIT(30)) return 1;
     *registers[15] += op0;
     flushPipeline();
@@ -320,7 +350,7 @@ int ArmInterp::bneT(uint16_t opcode) { // BNE label
 
 int ArmInterp::bcsT(uint16_t opcode) { // BCS label
     // Branch to offset if carry set (THUMB)
-    int32_t op0 = (int8_t)opcode << 1;
+    int32_t op0 = int8_t(opcode) * 2;
     if (~cpsr & BIT(29)) return 1;
     *registers[15] += op0;
     flushPipeline();
@@ -329,7 +359,7 @@ int ArmInterp::bcsT(uint16_t opcode) { // BCS label
 
 int ArmInterp::bccT(uint16_t opcode) { // BCC label
     // Branch to offset if carry clear (THUMB)
-    int32_t op0 = (int8_t)opcode << 1;
+    int32_t op0 = int8_t(opcode) * 2;
     if (cpsr & BIT(29)) return 1;
     *registers[15] += op0;
     flushPipeline();
@@ -338,7 +368,7 @@ int ArmInterp::bccT(uint16_t opcode) { // BCC label
 
 int ArmInterp::bmiT(uint16_t opcode) { // BMI label
     // Branch to offset if negative (THUMB)
-    int32_t op0 = (int8_t)opcode << 1;
+    int32_t op0 = int8_t(opcode) * 2;
     if (~cpsr & BIT(31)) return 1;
     *registers[15] += op0;
     flushPipeline();
@@ -347,7 +377,7 @@ int ArmInterp::bmiT(uint16_t opcode) { // BMI label
 
 int ArmInterp::bplT(uint16_t opcode) { // BPL label
     // Branch to offset if positive (THUMB)
-    int32_t op0 = (int8_t)opcode << 1;
+    int32_t op0 = int8_t(opcode) * 2;
     if (cpsr & BIT(31)) return 1;
     *registers[15] += op0;
     flushPipeline();
@@ -356,7 +386,7 @@ int ArmInterp::bplT(uint16_t opcode) { // BPL label
 
 int ArmInterp::bvsT(uint16_t opcode) { // BVS label
     // Branch to offset if overflow set (THUMB)
-    int32_t op0 = (int8_t)opcode << 1;
+    int32_t op0 = int8_t(opcode) * 2;
     if (~cpsr & BIT(28)) return 1;
     *registers[15] += op0;
     flushPipeline();
@@ -365,7 +395,7 @@ int ArmInterp::bvsT(uint16_t opcode) { // BVS label
 
 int ArmInterp::bvcT(uint16_t opcode) { // BVC label
     // Branch to offset if overflow clear (THUMB)
-    int32_t op0 = (int8_t)opcode << 1;
+    int32_t op0 = int8_t(opcode) * 2;
     if (cpsr & BIT(28)) return 1;
     *registers[15] += op0;
     flushPipeline();
@@ -374,7 +404,7 @@ int ArmInterp::bvcT(uint16_t opcode) { // BVC label
 
 int ArmInterp::bhiT(uint16_t opcode) { // BHI label
     // Branch to offset if higher (THUMB)
-    int32_t op0 = (int8_t)opcode << 1;
+    int32_t op0 = int8_t(opcode) * 2;
     if ((cpsr & 0x60000000) != 0x20000000) return 1;
     *registers[15] += op0;
     flushPipeline();
@@ -383,7 +413,7 @@ int ArmInterp::bhiT(uint16_t opcode) { // BHI label
 
 int ArmInterp::blsT(uint16_t opcode) { // BLS label
     // Branch to offset if lower or same (THUMB)
-    int32_t op0 = (int8_t)opcode << 1;
+    int32_t op0 = int8_t(opcode) * 2;
     if ((cpsr & 0x60000000) == 0x20000000) return 1;
     *registers[15] += op0;
     flushPipeline();
@@ -392,7 +422,7 @@ int ArmInterp::blsT(uint16_t opcode) { // BLS label
 
 int ArmInterp::bgeT(uint16_t opcode) { // BGE label
     // Branch to offset if signed greater or equal (THUMB)
-    int32_t op0 = (int8_t)opcode << 1;
+    int32_t op0 = int8_t(opcode) * 2;
     if ((cpsr ^ (cpsr << 3)) & BIT(31)) return 1;
     *registers[15] += op0;
     flushPipeline();
@@ -401,7 +431,7 @@ int ArmInterp::bgeT(uint16_t opcode) { // BGE label
 
 int ArmInterp::bltT(uint16_t opcode) { // BLT label
     // Branch to offset if signed less than (THUMB)
-    int32_t op0 = (int8_t)opcode << 1;
+    int32_t op0 = int8_t(opcode) * 2;
     if (~(cpsr ^ (cpsr << 3)) & BIT(31)) return 1;
     *registers[15] += op0;
     flushPipeline();
@@ -410,7 +440,7 @@ int ArmInterp::bltT(uint16_t opcode) { // BLT label
 
 int ArmInterp::bgtT(uint16_t opcode) { // BGT label
     // Branch to offset if signed greater than (THUMB)
-    int32_t op0 = (int8_t)opcode << 1;
+    int32_t op0 = int8_t(opcode) * 2;
     if (((cpsr ^ (cpsr << 3)) | (cpsr << 1)) & BIT(31)) return 1;
     *registers[15] += op0;
     flushPipeline();
@@ -419,7 +449,7 @@ int ArmInterp::bgtT(uint16_t opcode) { // BGT label
 
 int ArmInterp::bleT(uint16_t opcode) { // BLE label
     // Branch to offset if signed less or equal (THUMB)
-    int32_t op0 = (int8_t)opcode << 1;
+    int32_t op0 = int8_t(opcode) * 2;
     if (~((cpsr ^ (cpsr << 3)) | (cpsr << 1)) & BIT(31)) return 1;
     *registers[15] += op0;
     flushPipeline();
@@ -437,7 +467,7 @@ int ArmInterp::bT(uint16_t opcode) { // B label
 int ArmInterp::blSetupT(uint16_t opcode) { // BL/BLX label
     // Set the upper 11 bits of the target address for a long BL/BLX (THUMB)
     int32_t op0 = (int16_t)(opcode << 5) >> 4;
-    *registers[14] = *registers[15] + (op0 << 11);
+    *registers[14] = *registers[15] + op0 * 2048;
     return 1;
 }
 
@@ -453,6 +483,7 @@ int ArmInterp::blOffT(uint16_t opcode) { // BL label
 
 int ArmInterp::blxOffT(uint16_t opcode) { // BLX label
     // Long branch to offset with link and switch to ARM mode (THUMB)
+    if (opcode & 1) return undefinedInstruction(); // DDI0100I A7.1.17, bit[0] must be zero.
     uint32_t op0 = (opcode & 0x7FF) << 1;
     cpsr &= ~BIT(5);
     uint32_t ret = *registers[15] - 1;
@@ -470,11 +501,5 @@ int ArmInterp::swiT(uint16_t opcode) { // SWI #i
 }
 
 int ArmInterp::bkptT(uint16_t opcode) { // BKPT
-    // Software breakpoint (THUMB)
-    if (id == ARM9)
-        LOG_INFO("Triggering ARM9 software breakpoint\n");
-    else
-        LOG_INFO("Triggering ARM11 core %d software breakpoint\n", id);
-    *registers[15] -= 4;
-    return exception(0x0C);
+    return bkpt(opcode);
 }
