@@ -305,6 +305,11 @@ with tempfile.TemporaryDirectory(prefix='3beans-scripting-') as directory:
                 assert(cmd(6, 0x80FFFFF1) & (1 << 22) ~= 0) -- legacy MMC, not SD
                 c:write16(b + 2, 0)
                 c:write16(b + 0x26, 8); c:write16(b + 0x104, 8)
+                c:write16(b + 2, 1)
+                cmd(55); cmd(0x73)
+                local mmcScr = data(8)
+                for i = 0, 7 do assert(mmcScr[i] == 0) end -- legacy NAND must not advertise SD2 SWITCH_FUNC
+                c:write16(b + 2, 0)
                 cmd(55); cmd(0x73)
                 local scr = data(8)
                 assert(scr[0] == 2 and scr[1] == 5) -- SD 2.00, 1/4-bit bus

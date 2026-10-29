@@ -112,6 +112,71 @@ unsigned Cp15::cachePolicy11(CpuId id, uint32_t attributes) const {
     return 2;
 }
 
+void Cp15::cleanDataLine(DataLine &line) {
+    if (!line.valid || !line.dirty) return;
+    auto &map = core.memory.memMap11[line.physical >> 12];
+    if (map.write) {
+        memcpy(map.write + (line.physical & 0xFFF), line.bytes, 32);
+        ++map.tag;
+    }
+    line.dirty = false;
+}
+
+uint8_t *Cp15::dataCacheAccess(CpuId id, uint32_t physical, uint8_t *memory, bool write, unsigned policy) {
+    // Debugger/host memory inspection keeps its physical-memory view and must
+    // not allocate or evict guest lines.
+    if (!policy || !core.arms[id].executingInstruction) return memory;
+    const uint32_t base = physical & ~31U;
+    const unsigned set = (physical >> 5) & 127;
+    // Only participating ARM11 caches snoop Shared Normal transactions. The
+    // ARM9 and devices reach RAM and cannot see a dirty ARM11 line.
+    if (policy == 3) {
+        for (unsigned peer = 0; peer < 4; ++peer) {
+            if (peer == unsigned(id) || !smpEnabled(CpuId(peer))) continue;
+            for (auto &line : dataLines[peer][set]) {
+                if (!line.valid || !line.coherent || line.physical != base) continue;
+                cleanDataLine(line);
+                if (write) line.valid = false;
+            }
+        }
+    }
+    auto &ways = dataLines[id][set];
+    DataLine *line = nullptr;
+    for (auto &candidate : ways)
+        if (candidate.valid && candidate.physical == base) { line = &candidate; break; }
+    if (!line) {
+        unsigned locked = dataCacheLockdown[id] & 15;
+        if (locked == 15) locked = 14; // All locked behaves as way 0 unlocked.
+        auto &victim = dataVictim[id][set];
+        while (locked & BIT(victim)) victim = (victim + 1) & 3;
+        line = &ways[victim];
+        victim = (victim + 1) & 3;
+        cleanDataLine(*line);
+        line->physical = base; line->valid = true; line->dirty = false;
+        line->coherent = policy == 3;
+        const auto &map = core.memory.memMap11[physical >> 12];
+        memcpy(line->bytes, map.read + (base & 0xFFF), 32);
+    }
+    if (write) line->dirty = true;
+    return line->bytes + (physical & 31);
+}
+
+void Cp15::maintainDataCache(CpuId id, unsigned cm, unsigned cp, uint32_t physical) {
+    if (id == ARM9) return;
+    bool clean = cm == 10 || cm == 14;
+    bool invalidate = cm == 6 || cm == 7 || cm == 14;
+    for (unsigned set = 0; set < 128; ++set) {
+        if (cp && set != ((physical >> 5) & 127)) continue;
+        for (unsigned way = 0; way < 4; ++way) {
+            auto &line = dataLines[id][set][way];
+            if (cp == 1 && (!line.valid || line.physical != (physical & ~31U))) continue;
+            if (cp == 2 && way != (physical >> 30)) continue;
+            if (clean) cleanDataLine(line);
+            if (invalidate) { line.valid = false; line.dirty = false; }
+        }
+    }
+}
+
 void Cp15::diagnoseCpuAccess(CpuId id, uint32_t address, unsigned width, bool write) {
     uint32_t physical = address;
     const MmuMap *mapping = nullptr;
@@ -206,12 +271,23 @@ bool Cp15::cacheMaintenance(CpuId id, unsigned cm, unsigned cp, uint32_t value) 
     // undocumented c7 aliases must not silently clean dirty data.
     bool invalidate = cm == 6 || cm == 7 || cm == 14;
     bool clean = cm == 10 || cm == 14;
-    if ((!invalidate && !clean) || cp > 1 || (cm == 7 && cp != 0)) return false;
+    if ((!invalidate && !clean) || cp > (id == ARM9 ? 1U : 2U) || (cm == 7 && cp != 0)) return false;
     bool monitor = invalidate && id != ARM9 && core.arms[id].exclusive;
-    if (!cacheDiagnostics && !monitor) return true;
     uintptr_t key = 0;
-    if (cp == 1) {
-        uint32_t address = modifiedAddress(id, value), physical = address;
+    uint32_t physical = value;
+    if (cp == 2) {
+        auto &line = dataLines[id][(value >> 5) & 127][value >> 30];
+        if (line.valid) {
+            auto *data = core.memory.memMap11[line.physical >> 12].read;
+            if (data) key = uintptr_t(data + (line.physical & 0xFFF));
+            if (monitor && (line.physical == (core.arms[id].excAddress & ~31U)))
+                core.arms[id].exclusive = false;
+        }
+        maintainDataCache(id, cm, cp, value);
+        if (!key) return true;
+    }
+    else if (cp == 1) {
+        uint32_t address = modifiedAddress(id, value); physical = address;
         if (id != ARM9 && mmuEnables[id]) {
             try {
                 auto &map = mmuMaps[id][address >> 12];
@@ -224,14 +300,18 @@ bool Cp15::cacheMaintenance(CpuId id, unsigned cm, unsigned cp, uint32_t value) 
         // even when the maintained byte lies outside the tagged access itself.
         if (monitor && (physical & ~31U) == (core.arms[id].excAddress & ~31U))
             core.arms[id].exclusive = false;
+        maintainDataCache(id, cm, cp, physical);
         if (!cacheDiagnostics) return true;
         uint8_t *data = (id == ARM9 ? core.memory.memMap9 : core.memory.memMap11)[physical >> 12].read;
         if (!data) return true;
         key = uintptr_t(data + (physical & 0xFFF)) - (physical & 31);
     }
-    else if (monitor) core.arms[id].exclusive = false;
+    else {
+        if (monitor) core.arms[id].exclusive = false;
+        maintainDataCache(id, cm, cp, physical);
+    }
     if (!cacheDiagnostics) return true;
-    auto it = cp == 1 ? cacheLines.find(key) : cacheLines.begin();
+    auto it = cp ? cacheLines.find(key) : cacheLines.begin();
     while (it != cacheLines.end()) {
         auto &line = it->second;
         uint8_t self = BIT(id);
@@ -244,7 +324,7 @@ bool Cp15::cacheMaintenance(CpuId id, unsigned cm, unsigned cp, uint32_t value) 
         }
         if (!line.valid) it = cacheLines.erase(it);
         else ++it;
-        if (cp == 1) break;
+        if (cp) break;
     }
     return true;
 }
@@ -573,7 +653,7 @@ template <typename T> T Cp15::read(CpuId id, uint32_t address, bool forceUser) {
 template <typename T> T Cp15::readImpl(CpuId id, uint32_t address, bool forceUser, bool instruction) {
     const uint32_t faultAddress = modifiedAddress(id, address);
     if (!instruction) checkDataAlignment(id, address, sizeof(T), false);
-    if (id != ARM9 && (address & 0x3FF) + sizeof(T) > 0x400) {
+    if (id != ARM9 && (address & 31) + sizeof(T) > 32) {
         T value = 0;
         for (unsigned i = 0; i < sizeof(T); ++i) value |= T(readImpl<uint8_t>(id, address + i, forceUser, instruction)) << (8 * i);
         return value;
@@ -624,6 +704,8 @@ template <typename T> T Cp15::readImpl(CpuId id, uint32_t address, bool forceUse
     // Load an LSB-first value from a direct memory pointer
     T value = 0;
     data += (address & 0xFFF);
+    if (id != ARM9 && !instruction && mmuEnables[id])
+        data = dataCacheAccess(id, physicalAddress, data, false, cachePolicy11(id, attributes));
     for (uint32_t i = 0; i < sizeof(T); i++)
         value |= data[i] << (i << 3);
     return value;
@@ -641,7 +723,7 @@ template <typename T> void Cp15::write(CpuId id, uint32_t address, T value, bool
 template <typename T> void Cp15::writeImpl(CpuId id, uint32_t address, T value, bool forceUser) {
     const uint32_t faultAddress = modifiedAddress(id, address);
     checkDataAlignment(id, address, sizeof(T), true);
-    if (id != ARM9 && (address & 0x3FF) + sizeof(T) > 0x400) {
+    if (id != ARM9 && (address & 31) + sizeof(T) > 32) {
         for (unsigned i = 0; i < sizeof(T); ++i) writeImpl<uint8_t>(id, address + i, value >> (8 * i), forceUser);
         return;
     }
@@ -733,6 +815,8 @@ template <typename T> void Cp15::writeImpl(CpuId id, uint32_t address, T value, 
 
     // Write an LSB-first value to a direct memory pointer
     data += (address & 0xFFF);
+    if (id != ARM9 && mmuEnables[id])
+        data = dataCacheAccess(id, physicalAddress, data, true, cachePolicy11(id, attributes));
     for (uint32_t i = 0; i < sizeof(T); i++)
         data[i] = value >> (i << 3);
 }
@@ -819,7 +903,7 @@ void Cp15::writeReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp, uint32_t value
     if (id != ARM9) { // ARM11
         switch ((cn << 16) | (cm << 8) | cp) {
             // ACTLR stores prediction, cache policy, SMP and parity controls.
-            // Cache/coherency and prediction timing are not yet simulated.
+            // SMP participates in data-cache policy; prediction timing is absent.
             case 0x010001: auxiliaryRegs[id] = value & 0x7F; return;
             case 0x010002: coprocessorAccess[id] = value & 0x00F00000; return;
             case 0x090000: dataCacheLockdown[id] = value & 0xF; return;
@@ -842,18 +926,15 @@ void Cp15::writeReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp, uint32_t value
             case 0x060001: watchFaultAddressRegs[id] = value; return;
             case 0x070004: return writeWfi(id, value); // Wait for interrupt
             case 0x070501: return; // Invalidate i-cache line (stub)
-            case 0x070601: return; // Invalidate d-cache line (stub)
             case 0x070800: return writeAddrTrans(id, value, 0); // Privileged read address translation
             case 0x070801: return writeAddrTrans(id, value, 1); // Privileged write address translation
             case 0x070802: return writeAddrTrans(id, value, 2); // User read address translation
             case 0x070803: return writeAddrTrans(id, value, 3); // User write address translation
-            case 0x070A01: return; // Clean d-cache line (stub)
             case 0x070504: core.arms[id].invalidatePc(); return; // Prefetch flush / IMB
             case 0x070A04: // Drain buffered external errors at the next instruction boundary.
                 if (core.arms[id].executingInstruction) core.arms[id].abortDelay = 0;
                 return;
             case 0x070A05: return; // Data memory barrier (stub)
-            case 0x070E01: return; // Clean+invalidate d-cache line (stub)
             case 0x080500: return mmuInvalidate(id); // Invalidate i-TLB (stub)
             case 0x080501: return invalidateMva(id, value, false); // Invalidate i-TLB by MVA+ASID (stub)
             case 0x080502: return invalidateAsid(id, uint8_t(value)); // Invalidate i-TLB by ASID (stub)

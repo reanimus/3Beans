@@ -1196,6 +1196,7 @@ static void testExclusiveCoherency(ScriptSession& session) {
         for (uint32_t i = 0; i < 0x4000; i += 4) mem.write<uint32_t>(ARM11A, table + i, 0);
         mem.write<uint32_t>(ARM11A, table + 0x200 * 4, 0x20000C02);
         auto configure = [&](uint32_t attributes, bool shared) {
+            for (unsigned i = 0; i < count; ++i) cp.writeReg(CpuId(i), 7, 14, 0, 0);
             for (unsigned index : {0x300U, 0x400U})
                 mem.write<uint32_t>(ARM11A, table + index * 4, 0x20100C02 | attributes | (shared ? BIT(16) : 0));
             for (unsigned i = 0; i < count; ++i) {
@@ -1222,6 +1223,7 @@ static void testExclusiveCoherency(ScriptSession& session) {
                 for (unsigned load = 0; load < 4; ++load) for (unsigned write = 0; write < 4; ++write)
                 for (int offset : {-4,0,4,8,16,20,24,28,30,31,32,40}) {
                     if ((uint32_t(offset) & ((1U << write) - 1)) != 0) continue;
+                    for (unsigned cpu = 0; cpu < count; ++cpu) cp.writeReg(CpuId(cpu), 7, 6, 0, 0);
                     uint8_t expected[96];
                     for (unsigned n = 0; n < sizeof(expected); ++n) {
                         expected[n] = 0x40 + n; mem.write<uint8_t>(ARM11A, data - 32 + n, expected[n]);
@@ -1236,11 +1238,21 @@ static void testExclusiveCoherency(ScriptSession& session) {
                     unsigned status = shared && offset >= 0 && offset < 32;
                     check(core.arms[owner].debugReadRegister("r3") == status,
                           "Coherent 32-byte granule or Non-Shared local monitor incorrect");
+                    // Publish the peer first, then the owner. A Non-Shared
+                    // owner's private dirty line overwrites peer bytes in that
+                    // line; coherent stores instead preserve both updates.
+                    if (!shared) for (unsigned n = 32; n < 64; ++n) expected[n] = 0x40 + n;
                     if (!status) for (unsigned n = 0; n < (1U << load); ++n)
                         expected[48 + n] = (n < 4 ? 0xAABBCCDDU : 0xEEFF0011U) >> (8 * (n & 3));
+                    cp.writeReg(peer, 7, 14, 0, 0); cp.writeReg(owner, 7, 14, 0, 0);
                     for (unsigned n = 0; n < sizeof(expected); ++n)
-                        check(mem.read<uint8_t>(ARM11A, data - 32 + n) == expected[n],
-                              "Peer store/STREX data or guards incorrect");
+                        if (mem.read<uint8_t>(ARM11A, data - 32 + n) != expected[n])
+                            throw std::runtime_error("Peer store/STREX data or guards incorrect: shared=" +
+                                std::to_string(shared) + " attributes=" + std::to_string(attributes) +
+                                " load=" + std::to_string(load) + " write=" + std::to_string(write) +
+                                " offset=" + std::to_string(offset) + " byte=" + std::to_string(n) +
+                                " actual=" + std::to_string(mem.read<uint8_t>(ARM11A, data - 32 + n)) +
+                                " expected=" + std::to_string(expected[n]));
                     ++peerCases;
                 }
                 // Two reservations can coexist; the peer's successful STREX
@@ -1261,6 +1273,7 @@ static void testExclusiveCoherency(ScriptSession& session) {
             for (unsigned i = 0; i < count; ++i) {
                 CpuId id = CpuId(i);
                 step(id, loads[2], va + 16, 0, 0); step(id, stores[2], va + 16, 0x12345678, 0);
+                cp.writeReg(id, 7, 10, 1, va + 16);
                 check(core.arms[id].debugReadRegister("r3") == 0 && mem.read<uint32_t>(id, data + 16) == 0x12345678,
                       "Uncontended exclusive pair failed on an observed memory type");
                 ++soloCases;
@@ -7339,6 +7352,24 @@ static void testCp14PermissionsAndLines(ScriptSession& session) {
             write(0xEE000E11, UINT32_MAX);
             check(read(0xEE102E11) == 0x903E && irq.readMpLine(1) == expectedLines,
                   "DSCR writable mask incorrectly changed wDTRfull or COMMTX");
+            // DDI0360F Tables 12-6/8/9/11/12: Monitor-mode register state,
+            // including the breakpoint/watchpoint reset used by test FIRM.
+            for (unsigned op : {0U,4U,5U,6U,7U}) {
+                unsigned registers = op == 0 ? 1 : op < 6 ? 6 : 2;
+                for (unsigned n = 0; n < registers; ++n) {
+                    unsigned cm = op ? n : 7;
+                    uint32_t wr = 0xEE000E10 | (op << 5) | cm;
+                    uint32_t rd = wr | BIT(20) | (2 << 12);
+                    uint32_t mask = !op ? 0xDF : op == 4 ? (n < 4 ? ~3U : ~0U) :
+                        op == 5 ? (n < 4 ? 0x001F01E7U : 0x003F01E7U) : op == 6 ? ~3U : 0x001F01FF;
+                    write(wr, UINT32_MAX);
+                    check(read(rd) == mask, "Monitor debug register writable mask incorrect");
+                    write(wr, 0); check(read(rd) == 0, "Monitor debug register reset failed");
+                    check(step(wr, true, UINT32_MAX) == 4 && read(rd) == 0,
+                          "User changed a Monitor debug register");
+                    check(step(rd, true) == 4, "User read a Monitor debug register");
+                }
+            }
             for (uint32_t word : {0xEE000E16U,0xEE102E16U})
                 check(step(word, false) == 4, "MPCore exposed a CP14 WFAR instruction absent from Table 12-13");
             write(0xEE000E11, BIT(12));
@@ -7894,6 +7925,94 @@ static void i2cWrite(Core& core, uint8_t device, uint8_t reg, uint8_t value) {
     i2cSend(core, reg, 0x80);
     i2cSend(core, value, 0x81);
 }
+static void testArm11DataCache(ScriptSession& session) {
+    session.start(true);
+    auto &core = *session.core; auto &cp = core.cp15; auto &mem = core.memory;
+    constexpr uint32_t code = 0x20030000, data = 0x20060020, table = 0x20080000;
+    constexpr uint32_t cached = 0x30060020;
+    for (auto &cpu : core.arms) cpu.halt(0xFF);
+    for (uint32_t i = 0; i < 0x4000; i += 4) mem.write<uint32_t>(ARM11A, table + i, 0);
+    mem.write<uint32_t>(ARM11A, table + 0x200 * 4, 0x20000C02); // Uncached code/table.
+    mem.write<uint32_t>(ARM11A, table + 0x300 * 4, 0x20000C0E); // Non-Shared WB.
+    for (CpuId id : {ARM11A, ARM11B}) {
+        cp.writeReg(id, 2, 0, 0, table); cp.writeReg(id, 3, 0, 0, 3);
+        cp.writeReg(id, 1, 0, 0, BIT(23) | BIT(22) | BIT(2) | 1);
+    }
+    auto step = [&](CpuId id, uint32_t opcode, uint32_t address, uint32_t value = 0) {
+        for (auto &cpu : core.arms) cpu.halt(0xFF);
+        auto &cpu = core.arms[id]; cpu.unhalt(0xFF);
+        mem.write<uint32_t>(id, code, opcode); mem.write<uint32_t>(id, code + 4, 0xEAFFFFFE);
+        cpu.debugWriteRegister("cpsr", 0xD3); cpu.debugWriteRegister("r0", address);
+        cpu.debugWriteRegister("r1", value); cpu.debugWriteRegister("pc", code);
+        check(session.advance(id) == "step" && cpu.debugPc() == code + 4, "Data-cache guest step failed");
+        return cpu.debugReadRegister("r1");
+    };
+    auto store = [&](CpuId id, uint32_t address, uint32_t value) { step(id, 0xE5801000, address, value); };
+    auto load = [&](CpuId id, uint32_t address) { return step(id, 0xE5901000, address); };
+    auto maintain = [&](unsigned cm, unsigned op, uint32_t value) {
+        step(ARM11A, 0xEE070F10 | cm | (op << 5), value);
+    };
+    auto ram = [&]() { return mem.read<uint32_t>(ARM9, data); };
+    mem.write<uint32_t>(ARM9, data, 11);
+    store(ARM11A, cached, 22);
+    check(ram() == 11 && load(ARM11A, cached) == 22, "WB store leaked into physical RAM");
+    check(core.dmaRead<uint32_t>("ndma", 0, ARM9, data) == 11, "DMA snooped a private dirty line");
+    maintain(10, 1, cached + 7);
+    check(ram() == 22, "MVA clean did not publish dirty bytes");
+    mem.write<uint32_t>(ARM9, data, 33);
+    check(load(ARM11A, cached) == 22, "External write changed a cached copy");
+    maintain(10, 4, 0); maintain(10, 5, 0);
+    check(load(ARM11A, cached) == 22, "Barrier invalidated data cache");
+    maintain(6, 1, cached);
+    check(load(ARM11A, cached) == 33, "MVA invalidate did not refill from RAM");
+    store(ARM11A, cached, 44); maintain(6, 0, 0);
+    check(ram() == 33 && load(ARM11A, cached) == 33, "Invalidate wrote back dirty data");
+
+    // The boot9strap race depends on a full dirty line replacing a later ARM9
+    // write when four other lines contend for its 16 KiB/four-way cache set.
+    maintain(6, 0, 0);
+    store(ARM11A, cached, 0);
+    mem.write<uint32_t>(ARM9, data, 0x12345678);
+    for (unsigned i = 1; i <= 3; ++i) load(ARM11A, cached + i * 0x1000);
+    check(ram() == 0x12345678, "Cache evicted before its four ways filled");
+    load(ARM11A, cached + 4 * 0x1000);
+    check(ram() == 0, "Round-robin dirty eviction did not overwrite the external store");
+
+    // Format C lockdown selects the only allocatable way. Set/way operations
+    // identify that way and physical set without translating their operand.
+    maintain(6, 0, 0); cp.writeReg(ARM11A, 9, 0, 0, 0xB); // Only way 2 unlocked.
+    store(ARM11A, cached, 55);
+    maintain(10, 2, data & 0xFE0);
+    check(ram() == 0, "Set/way clean affected another way");
+    maintain(10, 2, (2U << 30) | (data & 0xFE0));
+    check(ram() == 55, "Set/way clean did not publish its selected line");
+    mem.write<uint32_t>(ARM9, data, 66);
+    maintain(6, 2, (2U << 30) | (data & 0xFE0));
+    check(load(ARM11A, cached) == 66, "Set/way invalidate retained its line");
+    cp.writeReg(ARM11A, 9, 0, 0, 0);
+    store(ARM11A, cached, 77); maintain(14, 0, 0);
+    check(ram() == 77, "Whole-cache clean/invalidate lost dirty bytes");
+
+    // Unaligned Normal accesses crossing a line retain byte order and clean
+    // both lines.
+    uint32_t crossing = cached + 31;
+    store(ARM11A, crossing, 0x11223344); maintain(10, 0, 0);
+    check(mem.read<uint32_t>(ARM9, data + 31) == 0x11223344, "Cache-line-spanning store was corrupted");
+    check(load(ARM11A, crossing) == 0x11223344, "Cache-line-spanning load was corrupted");
+
+    for (CpuId id : {ARM11A, ARM11B}) cp.writeReg(id, 7, 14, 0, 0);
+    mem.write<uint32_t>(ARM11A, table + 0x300 * 4, 0x20010C0E); // Shared WB.
+    for (CpuId id : {ARM11A, ARM11B}) {
+        cp.mmuInvalidate(id); cp.writeReg(id, 1, 0, 1, BIT(5));
+    }
+    core.interrupts.writeMpScuControl(ARM11A, 1, 1);
+    store(ARM11A, cached, 88);
+    check(load(ARM11B, cached) == 88, "Coherent peer missed dirty data");
+    store(ARM11B, cached, 99);
+    check(load(ARM11A, cached) == 99, "Coherent peer store did not invalidate the old copy");
+    session.start(true);
+}
+
 static void testCacheDiagnostics(ScriptSession& session) {
     int originalSystem = session.systemType;
     session.systemType = 2; session.start(true);
@@ -8358,8 +8477,15 @@ static void testGpuCacheDiagnostics(ScriptSession& session) {
             fresh(); store(cached, 0xFF0000FF); load(cached + 0x1000);
             for (auto &v : vertices) render.submitVertex(v);
             issue("dirty-read", "GPU-P3D", data);
-            check(mem.read<uint32_t>(ARM11A, dest) == 0xFF0000FF, "GPU diagnostic rasterization did not write its target");
+            check(mem.read<uint32_t>(ARM11A, dest) == 0xAABBCCDD, "GPU saw a texel still dirty in the CPU cache");
             load(cached + 0x1000); issue("stale-read", "cpu", dest);
+            cp.writeReg(ARM11A, 7, 10, 1, cached);
+            cp.writeReg(ARM11A, 7, 6, 1, cached + 0x1000);
+            render.setTexFmt(0, TEX_RGBA8); // Invalidate the renderer's texel cache too.
+            for (auto &v : vertices) render.submitVertex(v);
+            empty();
+            check(mem.read<uint32_t>(ARM11A, dest) == 0xFF0000FF,
+                  "GPU rasterization did not consume the cleaned CPU texel");
         }
         // Display scanout is also a consumer of CPU-produced RAM.
         core.i2c.initFirmLcd();
@@ -8983,10 +9109,12 @@ static void testDspCacheDiagnostics(ScriptSession& session) {
         if (!found) throw std::runtime_error(std::string("Missing DSP cache issue: ") + kind + " / " + engine);
     };
     DspLle lle(core);
+    mem.write<uint16_t>(ARM11A, 0x1FF40000, 0x5AA5);
     fresh(); step(true, dspData, 0x11223344);
-    check(lle.readData(0) == 0x3344, "DSP diagnostics changed data reads");
+    check(lle.readData(0) == 0x5AA5, "DSP saw data still dirty in the CPU cache");
     issue("dirty-read", "DSP-DATA", 0x1FF40000);
-    cp.writeReg(ARM11A, 7, 10, 1, dspData); lle.readData(0); empty();
+    cp.writeReg(ARM11A, 7, 10, 1, dspData);
+    check(lle.readData(0) == 0x3344, "DSP did not see cleaned CPU data"); empty();
     lle.writeData(0, 0xABCD); step(false, dspData, 0); issue("stale-read", "cpu", 0x1FF40000);
     cp.writeReg(ARM11A, 7, 6, 1, dspData); step(false, dspData, 0); empty();
     check(lle.readData(0x801A) == 0xC902, "DSP I/O reads changed"); empty();
@@ -9005,22 +9133,29 @@ static void testDspCacheDiagnostics(ScriptSession& session) {
         reg(0x1C8, 1); reg(0x1CA, 1); reg(0x1CC, 1);
         reg(0x1DA, toAhb ? 0x70 : 7); reg(0x1DE, BIT(14));
     };
+    mem.write<uint16_t>(ARM11A, data, 0x9ABC);
     fresh(); step(true, cached, 0x12345678); step(false, dspData, 0);
     dma(false); issue("dirty-read", "DSP-DMA", data);
-    check(mem.read<uint16_t>(ARM11A, 0x1FF40000) == 0x5678, "DSP DMA payload changed");
+    check(mem.read<uint16_t>(ARM11A, 0x1FF40000) == 0x9ABC, "DSP DMA saw a dirty CPU store");
     step(false, dspData, 0); issue("stale-read", "cpu", 0x1FF40000);
+    cp.writeReg(ARM11A, 7, 10, 1, cached); cp.writeReg(ARM11A, 7, 6, 1, dspData);
+    dma(false); empty();
+    check(mem.read<uint16_t>(ARM11A, 0x1FF40000) == 0x5678, "DSP DMA did not see the cleaned CPU store");
     fresh(); step(false, cached, 0); dma(true); empty();
     step(false, cached, 0); issue("stale-read", "cpu", data);
     // HPI FIFO access on both emulation backends observes the same WRAM owner.
     DspHle hle(core);
     for (Dsp* dsp : {static_cast<Dsp*>(&lle), static_cast<Dsp*>(&hle)}) {
         const char* engine = dsp == &lle ? "DSP-DMA" : "DSP-HLE";
+        uint16_t old = mem.read<uint16_t>(ARM11A, 0x1FF40000);
         fresh(); step(true, dspData, 0xAABBCCDD);
         dsp->writePcfg(0xFFFF, 0); dsp->writePadr(0xFFFF, 0);
         dsp->writePcfg(0xFFFF, BIT(4));
-        check(dsp->readPdata() == 0xCCDD, "DSP FIFO diagnostic read changed its value");
+        check(dsp->readPdata() == old, "DSP FIFO saw a dirty CPU store");
         issue("dirty-read", engine, 0x1FF40000);
         cp.writeReg(ARM11A, 7, 14, 1, dspData); step(false, dspData, 0);
+        dsp->writePcfg(0xFFFF, 0); dsp->writePadr(0xFFFF, 0); dsp->writePcfg(0xFFFF, BIT(4));
+        check(dsp->readPdata() == 0xCCDD, "DSP FIFO did not see the cleaned CPU store"); empty();
         dsp->writePcfg(0xFFFF, 0); dsp->writePadr(0xFFFF, 0); dsp->writePdata(0xFFFF, 0x55AA);
         empty(); step(false, dspData, 0); issue("stale-read", "cpu", 0x1FF40000);
     }
@@ -13449,6 +13584,7 @@ int main(int argc, char** argv) {
         testPdcPeriodicIrq(session);
         testPdcRegisters(session);
         testClockSwitching(session);
+        testArm11DataCache(session);
         testCacheDiagnostics(session);
         testSharedCacheDiagnostics(session);
         testGpuCacheDiagnostics(session);

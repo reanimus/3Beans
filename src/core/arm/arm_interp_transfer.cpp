@@ -1126,6 +1126,11 @@ int ArmInterp::mrc(uint32_t opcode) { // MRC Pn,<cpopc>,Rd,Cn,Cm,<cp>
         uint32_t value;
         if (!cpopc && !cn && !cp && (cm == 0 || cm == 1 || cm == 5))
             value = cm == 0 ? 0x15110005 : cm == 1 ? debugStatus : 0;
+        else if (!cpopc && !cn && !cp && cm == 7) value = debugVectorCatch;
+        else if (!cpopc && !cn && cp == 4 && cm < 6) value = debugBreakpointValue[cm];
+        else if (!cpopc && !cn && cp == 5 && cm < 6) value = debugBreakpointControl[cm];
+        else if (!cpopc && !cn && cp == 6 && cm < 2) value = debugWatchpointValue[cm];
+        else if (!cpopc && !cn && cp == 7 && cm < 2) value = debugWatchpointControl[cm];
         else if (cpopc == 1 && !cn) value = 0; // Measured privileged trace read bank.
         else if (cpopc == 7 && !cm && !cp && cn < 4)
             value = cn == 0 ? 0x74100064 : cn == 1 ? jazelleOs : cn == 2 ? jazelleMain : jazelleConfig;
@@ -1200,6 +1205,20 @@ int ArmInterp::mcr(uint32_t opcode) { // MCR Pn,<cpopc>,Rd,Cn,Cm,<cp>
                 return 1;
             }
             if (cm == 5) { writeDebugData(rd); return 1; }
+            if (cm == 7) { debugVectorCatch = rd & 0xDF; return 1; }
+        }
+        // DDI0360F 12.3.5-12.3.9. The decode/privilege gate requires
+        // Monitor mode before these register accesses reach execution.
+        // Comparator-triggered debug exceptions remain unimplemented.
+        if (!cpopc && !cn) {
+            if (cp == 4 && cm < 6) {
+                debugBreakpointValue[cm] = rd & (cm < 4 ? ~3U : ~0U); return 1;
+            }
+            if (cp == 5 && cm < 6) {
+                debugBreakpointControl[cm] = rd & (cm < 4 ? 0x001F01E7U : 0x003F01E7U); return 1;
+            }
+            if (cp == 6 && cm < 2) { debugWatchpointValue[cm] = rd & ~3U; return 1; }
+            if (cp == 7 && cm < 2) { debugWatchpointControl[cm] = rd & 0x001F01FF; return 1; }
         }
         if (cpopc == 7 && !cm && !cp && cn < 4) {
             if (cn == 1) jazelleOs = rd & 3;

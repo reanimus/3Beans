@@ -17,7 +17,7 @@ are deferred until the primary 3DS requirements are verified. Existing
 | --- | --- | --- |
 | 1, 2, 18 | Precise data/prefetch aborts; ARM9 MPU regions/permissions; ARM11 translation, domain, AP/XN and alignment faults; fault register state; guest-handler regression tests including fault recovery and debug access separation | ARM11 descriptor/access/domain/permission/alignment faults, ARM9 MPU checks and documented physical-window/slave decoding are implemented. The original F0000000 probe now aborts; MMU aliases and CPU-private I/O are checked. ARM11 pending aborts and corrected fault registers are modeled. Undocumented mirrors, fine I/O decode, transaction timing and multi-access partial effects remain open |
 | 3 | Missing 41 integer instructions; architectural undefined encodings trap without diagnostic opt-in; distinguish valid-but-unimplemented instructions; control/VFP gaps and partial semantics from the instruction audit | All 41 listed integer instructions, BXJ, CPS, SETEND and four VFP transfers implemented and regression-tested. VFP conversions/arithmetic/context and physical-range exclusive monitors cover additional cases. The current correction distinguishes Non-Shared local tags from coherent Shared 32-byte granules and fixes inner/outer cache-policy selection; validation is recorded below. D108 CP14 write/transfer state and silicon exceptions are implemented and validated with the full build, native/CLI suites, sanitizers and production payload replay. Exact external-monitor/device behavior and broader conformance remain follow-up work |
-| 4, 18 | Optional cache-coherence instrumentation with Lua observations, clean/invalidate tracking for CPU/peer/device traffic; CP15 cache/attribute registers and maintenance decoding | Diagnostic tracking and Lua reports cover CPU, DMA, GPU, DSP and CSND dirty/stale lines and maintenance. Shared Normal requires effective inner WBWA plus SMP/SCU; both inner WB encodings normalize to WBWA. The current correction selects inner policy from PAR bits 5:4 and expands the matrix to 736 policy/14 peer/130 bus cases. Full cache contents, replacement, instruction visibility and SCU/bus timing are follow-up fidelity work beyond item 4's requested instrumentation; CP15 requirements are audited with items 1/2/18 |
+| 4, 18 | Optional cache-coherence instrumentation with Lua observations, clean/invalidate tracking for CPU/peer/device traffic; CP15 cache/attribute registers and maintenance decoding | Diagnostic tracking and Lua reports cover CPU, DMA, GPU, DSP and CSND dirty/stale lines and maintenance. Shared Normal requires effective inner WBWA plus SMP/SCU; both inner WB encodings normalize to WBWA. The current correction selects inner policy from PAR bits 5:4 and expands the matrix to 736 policy/14 peer/130 bus cases. The normal-boot follow-up below adds ARM11 data-cache contents, replacement and set/way maintenance. ARM9 cache contents, instruction visibility and exact SCU/bus timing remain follow-up fidelity work; CP15 requirements are audited with items 1/2/18 |
 | 5 | CDMA command/access-type completion; observable DMA transfers; ordering/interrupt tests. Preserve/document CPU-copy FIRM loader behavior | DMA callbacks, burst/request isolation, FIFO/endian behavior, event/loop semantics and NDMA timer/peripheral paths tested. Console CR0/manager security, AXI attribute observations, held event/abort IRQs, request routing, completion messages and flush/status handshakes are implemented. Control backpressure and kill/reuse cases are tested; slave protection/cache effects, actual bus queues and physical handshake timing remain open |
 | 6 | Document device/master-clock relationships; implement ARM11 clock switching; validate timer/CPU ratios | CPU scaling and powered-core WFI handshake implemented; clock units/limits documented; validation below |
 | 7 | Document exact FIRM handoff, ARM11 CP15 and SP; evaluate loader-specific profiles using actual loader sources | Entry-state table and CPU-copy behavior documented; loader profiles explicitly deferred after pinned source comparison; regression validation below |
@@ -6659,3 +6659,22 @@ both real-payload replays. The hardware request document records the delivered
 captures and optional remaining spaces. The primary native 3DS scope is
 complete; the broader fidelity limits recorded throughout this ledger remain
 explicit follow-up work, and GBA execution remains a deferred stretch goal.
+
+
+## Normal NAND/Luma instruction-FIRM boot follow-up (2026-10-29)
+
+The [chainloader report](instruction-test-chainloader.md) records the new normal
+Boot ROM → NAND boot9strap → Luma → instruction-FIRM run, without direct FIRM
+loading. It required isolating the legacy NAND SCR profile from SD2 discovery,
+actual ARM11 dirty-cache visibility/replacement and set/way maintenance, and
+Monitor-mode debug-register state for the firmware's run reset. ARM11 data
+caches now model 16 KiB/four-way PIPT WBWA contents with 32-byte lines; ARM9
+cache contents, instruction caches, store buffers and exact SCU migration/timing
+remain incomplete. Debug-register masks/state do not implement comparator hits.
+
+The bounded production run completes eight ARM11 entry-runs with 1,394 passing
+assertions, zero failures and zero unexpected exceptions. It does not complete
+the 369-entry suite. Focused sanitizer regressions cover the new cache data,
+coherent/exclusive accesses, GPU visibility and CP14 register behavior; hardware
+follow-up requests cover replacement, set/way/lockdown and Monitor-mode masks.
+GBA execution remains a deferred stretch goal.

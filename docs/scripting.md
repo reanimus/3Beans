@@ -752,13 +752,18 @@ default function. Check mode leaves selection unchanged; set mode cancels all
 changes if any group requests an unsupported function. `0xF` retains the current
 selection. The synthetic profile reports 100 mA maximum current for valid
 selections, zero for invalid ones, and no busy functions. CSD advertises class 10
-and reports 25/50 MHz according to the selected mode. SCR reports SD 2.00 with
+and reports 25/50 MHz according to the selected mode. The SD SCR reports SD 2.00 with
 1-bit and 4-bit bus support. This is a partial protocol model, not full SD 2.00
 conformance.
 
 Selection is shared between controllers, survives host-controller reset, and
 returns to default on CMD0. CMD6 outside transfer state, with reserved argument
 bits set, or on the legacy MMC profile returns card-status ILLEGAL_COMMAND.
+The legacy NAND profile retains a zero SCR discovery block. Advertising the
+SD-only capability bits there makes Boot9 request an unsupported switch-function
+data transfer and stalls normal boot. This compatibility behavior does not
+implement a complete eMMC command set. A normal-boot chainloader investigation
+is recorded in [instruction-test-chainloader.md](instruction-test-chainloader.md).
 Switching takes effect at command dispatch: serial timing, the eight-clock
 post-data switching interval, and high-speed throughput are not simulated.
 Layouts and query/set rules follow the SD Association's
@@ -1494,6 +1499,26 @@ Only ARM CPU data accesses trigger watchpoints. Instruction fetches, Lua inspect
 physical device/DMA traffic, GPU, and DSP accesses do not. This implementation does not
 add a remote debugger or DSP stepping. Use the separate `dma` event for DMA data accesses.
 
+## ARM11 data cache
+
+Guest ARM11 data accesses now use a 16 KiB, four-way, physically indexed and
+tagged write-back cache with 32-byte lines and round-robin replacement. Its
+capacity matches the reported Cache Type register. Effective MMU attributes,
+SCTLR.C, ACTLR.SMP and SCU enable determine allocation and coherent peer access.
+Dirty private lines reach RAM on eviction or explicit clean; ARM9 and devices
+do not snoop them. CPU reads can therefore differ from RAM inspected through
+Lua or consumed by DMA. Debugger inspection does not allocate or evict lines.
+Whole-cache, MVA and set/way clean/invalidate operate on actual ARM11 bytes;
+way lockdown constrains allocation, with all ways locked leaving way 0 usable.
+
+This supplies the dirty eviction and set/way maintenance needed by the normal
+Boot ROM/boot9strap/Luma path; see the
+[instruction-FIRM boot report](instruction-test-chainloader.md). ARM9 cache
+contents, instruction caches, store buffers, bus timing and exact SCU
+ownership/migration are still incomplete. Shared peer reads currently publish
+dirty data to RAM before supplying the peer. PLD does not allocate actual data
+lines. This is functional cache visibility, not a cycle-accurate memory system.
+
 ## Cache coherence diagnostics
 
 Enable the optional CPU/DMA diagnostic mode before the accesses under test:
@@ -1586,6 +1611,8 @@ multiple reports. Reports are not deduplicated.
 
 CP15 c7,c6,{0,1}, c7,c10,{0,1}, c7,c14,{0,1} update the accessing CPU's shadow
 state for whole-cache or MVA maintenance; c7,c7,0 invalidates its data state too.
+ARM11 set/way operations (opcode2=2) update the shadow entry selected by its
+actual resident cache tag, as well as maintaining that data line.
 MVA maintenance resolves the current translation and affects just that physical
 line. Clean preserves validity; invalidate clears validity and staleness;
 clean-and-invalidate performs both. Barriers, instruction-cache and TLB
@@ -1601,13 +1628,15 @@ observed when the backend accesses emulated RAM, including deferred writeback;
 the host's internal texture/framebuffer caches are not simulated by this tracker.
 Scanout follows the current frame-based display model, including panel blanking.
 
-This is conservative instrumentation, with flat-memory values still returned.
+The diagnostic tracker remains conservative and separate from actual ARM11
+cache contents. Enabling or resetting diagnostics does not reset guest caches.
 Cacheable writes are treated as allocating and resident lines persist until
 explicit or coherent-peer invalidation. Dirty obligations persist until an
 explicit clean or ownership transfer; the tracker does not predict the MESI
 writebacks or migratory-line choices that can occur on a coherent peer read.
-Replacement, set/way placement and maintenance, actual SCU tag RAMs,
-instruction caches and write-buffer ordering are not modelled here.
+The tracker does not retire obligations on incidental replacement or peer-read
+writeback. Actual SCU tag RAMs, instruction caches and write-buffer ordering
+are not modelled here.
 DSP/HLE/audio accesses follow the existing emulated access paths and do not add
 DSP cache or DMA timing fidelity. These limitations can produce extra reports
 to noncoherent consumers after hardware might have written a line back. A clean trace does not establish hardware

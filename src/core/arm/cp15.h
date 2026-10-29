@@ -100,6 +100,17 @@ private:
     bool cacheOverflow = false;
     unsigned cachePolicy(CpuId id, uint32_t address, const MmuMap *mapping);
     unsigned cachePolicy11(CpuId id, uint32_t attributes) const;
+    // ARM11 MPCore: 16 KiB PIPT, four ways, 32-byte lines (DDI0360F 1.2/7.2).
+    struct DataLine {
+        uint32_t physical = 0;
+        bool valid = false, dirty = false, coherent = false;
+        uint8_t bytes[32] = {};
+    };
+    DataLine dataLines[4][128][4];
+    uint8_t dataVictim[4][128] = {};
+    uint8_t *dataCacheAccess(CpuId id, uint32_t physical, uint8_t *memory, bool write, unsigned policy);
+    void cleanDataLine(DataLine &line);
+    void maintainDataCache(CpuId id, unsigned cm, unsigned cp, uint32_t physical);
     uint32_t memoryAttributes(CpuId id, const MmuMap &mapping) const;
     uint32_t defaultMemoryAttributes(CpuId id) const;
     void checkDataAlignment(CpuId id, uint32_t address, unsigned size, bool write);

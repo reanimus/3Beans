@@ -93,6 +93,9 @@ private:
     // CP14 state is per ARM11 and survives a pipeline/entry-point reinit.
     // There is no external debugger to consume wDTR or fill rDTR.
     uint32_t debugStatus = 2, debugWriteData = 0;
+    uint32_t debugVectorCatch = 0;
+    uint32_t debugBreakpointValue[6] = {}, debugBreakpointControl[6] = {};
+    uint32_t debugWatchpointValue[2] = {}, debugWatchpointControl[2] = {};
     uint32_t jazelleOs = 0, jazelleMain = 0x18000000, jazelleConfig = 0x0038CB8B;
     void writeDebugData(uint32_t value);
     int dtrTransfer(uint32_t opcode, bool load);

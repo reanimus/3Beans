@@ -454,8 +454,7 @@ bool ArmInterp::undefinedCoprocessor(uint32_t opcode) const {
                 if (cn) return true;
                 if (!cp && cm == 1) return user; // DSCR is privileged.
                 if (!cp && cm == 5) return user && (debugStatus & BIT(12));
-                // Only implemented debug registers are accessible in Monitor
-                // mode. Their execution remains diagnostic, not simulated.
+                // Implemented debug registers are accessible in Monitor mode.
                 bool other = (!cp && cm == 7) ||
                     ((cp == 4 || cp == 5) && cm < 6) || (cp >= 6 && cm < 2);
                 return !other || user || !(debugStatus & BIT(15));

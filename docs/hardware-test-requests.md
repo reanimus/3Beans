@@ -277,6 +277,41 @@ DATAEND/error flags and whether DRQ continues. Do not add SD or NAND writes for
 this capture; physical lock-tab write semantics are already specified by the
 SD Association, and these observations concern host signals and cancellation.
 
+## Normal-boot follow-ups (2026-10-29)
+
+The [chainloader investigation](instruction-test-chainloader.md) now reaches
+instruction FIRM through the normal NAND/boot9strap/Luma path. These additions
+would help validate the newly exercised behavior on the physical Old 3DS:
+
+- **Dirty eviction against ARM9 writes.** In a dedicated arena, let ARM11 hold
+  a dirty Non-Shared WB line, then have ARM9 change a different word of its RAM
+  backing. Have ARM11 access increasing numbers of lines spaced 4 KiB apart,
+  recording ARM9's physical readback after each access. Include explicit clean,
+  invalidate, and clean/invalidate controls, and repeat with one allocatable
+  cache way. Record all 32 bytes, not just the word ARM11 changed: boot9strap's
+  handoff depends on a dirty line publishing older neighboring bytes. Use a
+  separate noncacheable mailbox for synchronization and a bounded watchdog;
+  report replacement/race observations as INFO rather than assuming a fixed
+  eviction point. Capture cache type, descriptors, SCTLR, ACTLR, SCU and way
+  lockdown alongside each variant.
+- **Set/way maintenance and lockdown.** Fill distinct patterns into every way
+  of one set, clean or invalidate one selected way, and record physical and
+  cached views. Cover clean-only, discard-only and clean/invalidate, plus all
+  ways locked (the TRM specifies that way 0 remains allocatable). Restore and
+  clean the arena before changing attributes or leaving the entry.
+- **Monitor debug-register masks.** The current captures establish accesses
+  with debug mode disabled. Add a guarded Monitor-mode read/write/reset sweep
+  of VCR, six BVR/BCR pairs and two WVR/WCR pairs. Preserve their original state,
+  keep comparators disabled while checking address/control masks, and clear
+  VCR before intentionally provoking an exception. Label these separately
+  from actual breakpoint/watchpoint hit tests. New 3Beans state/masks currently
+  follow DDI0360F; these variants have not yet been replayed from hardware.
+- **Startup progress records.** Persist small phase markers before and after
+  `run_reset`, before `ident.txt`, and before the first entry. Include the FIRM
+  build ID and inherited DSCR/SCTLR/ACTLR state. The first real chainload failed
+  while clearing BCR0, before an entry name existed; such markers would make
+  startup failures easier to distinguish from a test-case failure.
+
 ## References
 
 - ARM11 MPCore TRM DDI0360F, sections 12.3 and 12.5, especially Tables 12-13/14.

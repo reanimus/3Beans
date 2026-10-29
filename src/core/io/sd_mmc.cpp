@@ -667,9 +667,11 @@ void SdMmc::sdSendOpCond() {
 void SdMmc::getScr() {
     prepareRead();
     // SCR bytes are transmitted MSB first: SD_SPEC=2 (2.00), 1/4-bit bus.
+    // Keep the legacy MMC profile's zero discovery block: advertising SD2
+    // there makes Boot9 request an SD-only switch-function data transfer.
     curBlock = 0;
     card().status = (card().status & ~0x1E00) | (4 << 9);
-    pushFifo(0x00000502);
+    pushFifo((sdPortSelect & 1) ? 0 : 0x00000502);
     pushFifo(0);
     pushCardStatus();
     core.ndma.setDrq(0x6 + id);
