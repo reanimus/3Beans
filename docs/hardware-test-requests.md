@@ -334,6 +334,30 @@ future emulator investigations easier:
   easier. `profile` currently records a label and does not change selection.
   Preserve the current default selection and export the requested entry list
   so the integrity checker can detect an omitted requested entry.
+- **First differing generated vector.** Retain the aggregate count/hash, but
+  also export the first few differing opcodes, operand registers, incoming
+  NZCV and expected/actual results. The nine `INT_SWEEP` failures share the
+  RSCS flag bug; a concrete vector makes that much faster to establish than
+  comparing aggregate hashes. Keep random seeds and generator versions in the
+  record so vectors can become independent emulator regressions.
+- **Secondary-core timeout state.** Add a per-core phase marker around mailbox
+  preparation, waiter-ready, first release, second release and return. On a
+  timeout, export the last phase, mailbox sequence/ready/done/alive, private
+  timer load/counter/control, PMNC/CCNT and GIC state from the last successful
+  peer observation. Do not require another mailbox reply to diagnose a stuck
+  mailbox. This distinguishes a core that never started from a core stuck
+  inside an otherwise successful command.
+- **Census restoration diagnostics.** Check runner A/I/F state at a safe
+  boundary after each encoding, and record the first offending encoding,
+  preset, mode and saved/returned CPSR before restoring it. The current
+  `THUMB_CENSUS_P2` guard only identifies the leak after 65,536 encodings.
+  Keep these diagnostics outside the measured instruction window.
+- **Assert established unused-word behavior.** Existing physical captures
+  establish that FLDMX/FSTMX do not access the trailing unused word. Promote
+  the guard-page and sentinel-word observations to explicit checks, including
+  the 33-word encoding for all D0-D15, little/big endian and abort/reissue.
+  Preserve partial-register snapshots as observations where the architecture
+  leaves their contents unspecified.
 
 ## References
 

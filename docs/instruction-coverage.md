@@ -152,7 +152,7 @@ not generally detect them.
 | --- | --- |
 | `LDRT`, `STRT`, `LDRBT`, `STRBT` | ARM9/ARM11 accesses now force User permissions without changing CPU mode. |
 | Doubleword register pairs | LDRD/STRD select architectural registers across bank boundaries, retain stable addresses with overlapping bases, and follow captured CPU-specific writeback and r14/PC behavior. ARM11 doubleword exclusives also use bank-aware pairs and reject odd pairs. |
-| Scalar data alignment | ARM11 U=1,A=0 permits unaligned halfword/word accesses only to Normal memory. Device and Strongly Ordered mappings fault before byte splitting, including across 1 KiB/4 KiB boundaries. TEX remapping and the MMU-off Strongly Ordered default are honored. Legacy U=0 layout and PC-load corner cases remain open. |
+| Scalar data alignment | ARM11 U=1,A=0 permits unaligned halfword/word accesses only to Normal memory. Device and Strongly Ordered mappings fault before byte splitting, including across 1 KiB/4 KiB boundaries. TEX remapping and the MMU-off Strongly Ordered default are honored. Legacy U=0 guest transfers align their words, with rotation for ordinary LDR/SWP; the full FIRM ALIGN_UA entry passes. Broader PC-load corner cases remain open. |
 | `SRS` / `RFE` | SRS without an SPSR and RFE in User mode trap. Completed RFE reads both words before restoring state, forces M[4] to one and applies writeback to the source bank. Defined modes, byte order, first/second-word faults and base restoration are regression-tested; general reserved-mode and pipeline behavior remains open. |
 | VFP comparisons | Single/double normal/E/zero forms classify raw NaNs and subnormals, honor DN/FZ, set IOC/IDC, and capture scalar exceptional state for later triggering. IOE and IDE paths are modeled. Pipeline/pretrigger timing and mixed exceptional-input priority need further validation. |
 | VFP IXE trapping | All single/double CDP operations take a precise undefined exception with EX set when IXE is enabled, preserving instruction context and operands. Transfers do not trap solely because of IXE. |
@@ -188,9 +188,9 @@ unfinished.
 
 ARM11 strict data alignment (SCTLR A) now raises data aborts before translation
 or partial writes. LDRD/STRD additionally check eight-byte alignment with U=0,A=1
-and four-byte alignment with U=1. ARM946E-S reserves the A bit. ARM11 A=0
-alignment rules for other special access classes and legacy U=0 data layout
-remain incomplete; this is not full alignment conformance.
+and four-byte alignment with U=1. ARM946E-S reserves the A bit. ARM11 legacy U=0 guest transfers now use aligned memory accesses, with
+rotation for ordinary word loads and SWP; the complete FIRM ALIGN_UA entry
+passes. Other silicon-specific transfer corner cases remain open.
 
 ## Current diagnostic behavior
 

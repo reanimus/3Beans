@@ -1,5 +1,11 @@
 # Instruction FIRM: complete normal-boot run, 2026-10-29
 
+**Latest follow-up:** run `261029-110910` completes with **357 PASS, 12 FAIL,
+42 failed assertions and no unexpected exceptions**. See
+[the resolution audit below](#follow-up-357-pass-12-fail) and its
+[JSON companion](instruction-test-followup-2026-10-29.json). The original
+`261029-102725` report follows as the baseline.
+
 Run **261029-102725 completed all 369 selected entry-runs and powered off normally**:
 **333 PASS, 36 FAIL, 0 ABORTED**. The logs contain **73,063 passing assertions,
 244 failing assertions, 3,830 INFO records and 1 unexpected exception**. The
@@ -248,3 +254,162 @@ result/bin/3beans --headless \
 
 The runner has no host deadline or frame cutoff. It observes the firmware's
 completion marker and power request. The firmware creates a new run directory.
+
+## Follow-up: 357 PASS, 12 FAIL
+
+The fixes in `a56a98c` and `aff1414` were followed by another complete normal
+Boot ROM → NAND boot9strap → Luma chainloader run. **Run `261029-110910`
+completed all 369 entries and powered off naturally: 357 PASS, 12 FAIL,
+0 ABORTED.** It contains **73,247 passing assertions, 42 failing assertions,
+3,816 INFO records and no unexpected exceptions**. The official integrity
+checker validates 369 entries and 38 census tables with **0 errors and
+0 warnings**.
+
+| Measurement | Baseline `261029-102725` | Follow-up `261029-110910` |
+| --- | ---: | ---: |
+| Passing entry-runs | 333 | 357 |
+| Failing entry-runs | 36 | 12 |
+| Failing assertions | 244 | 42 |
+| Unexpected exceptions | 1 | 0 |
+| Census completion/exception-class differences | 100 | 32 |
+
+All **202 resolved failing assertions** belong to the original baseline.
+The 42 remaining failure lines exactly match the unresolved subset of that
+baseline; this run introduces no additional failed assertions. Assertion
+counts include generated vector groups and are not an instruction-coverage
+percentage.
+
+The [follow-up JSON](instruction-test-followup-2026-10-29.json) records every
+entry, every current failure line, a disposition for **each of the original
+244 failing assertions**, the contained ARM9 exception, and **each of the
+original 100 census class differences**. The earlier JSON remains the
+unaltered baseline.
+
+### Fixes confirmed by the full run
+
+- **Eight arithmetic entry-runs:** both CPUs' `INT_SWEEP`, `DP_FLAGS`,
+  `THUMB_DP_SWEEP` and `THUMB_ALU` now pass. RSCS cleared only N/Z before
+  combining its result flags, retaining old C/V bits; it now replaces NZCV.
+  Thumb NEG now sets V for the most-negative operand and reports borrow
+  correctly.
+- **Five CPSR entry-runs:** `PSR_EDGE`, `MSR_USER`, both `MSR_FIELDS` runs and
+  `THUMB_CENSUS_P2` now pass. User MSR register/immediate field writes apply
+  the CPU-specific UserMask, preserving T, A/I/F and processor mode. The
+  census's aggregate interrupt-mask restoration guard also passes.
+- **Three alignment/PC-store entry-runs:** `ALIGN_UA` and both `PC_WRITE`
+  runs now pass. ARM11 U=0 guest accesses align their memory transfers;
+  ordinary word loads and SWP rotate the aligned word. Lua's byte-addressed
+  inspection view is preserved. STR and STM store PC+8 on ARM11 and PC+12
+  on ARM9, matching the physical captures.
+- **Three VFP transfer entry-runs:** `VFP_LS`, `VFP_ABORT_MID` and
+  `ENDIAN_SETEND` now pass. Extended FLDMX/FSTMX transfer the register words
+  and skip the unused trailing word, while retaining its space in the
+  writeback distance. Offset 33 no longer wraps that word into s0, and
+  abort/reissue preserves registers outside the load list.
+- **One locked-TLB entry-run:** `MMU_EXTRA` now passes. Installing a locked
+  entry invalidates fragments of the replaced victim only. The former
+  whole-map invalidation caused a subsequent instruction fetch to walk and
+  overwrite the preserved data entry while P was still set.
+- **Four ARM9 control entry-runs:** `MRC_PC_FLAGS`, `VECTORS_LOW`,
+  `CTRL_TCM` and `WFI9` now pass. Process-ID storage implements both measured
+  c13 aliases, making the high-vector recorder tags readable. SCTLR.L4
+  inhibits load-PC interworking. ITCM load mode passes overlapping reads to
+  DTCM while writes still reach ITCM, eliminating the sole unexpected
+  exception. The alternate WFI form decodes c15,c8,2.
+
+Within the still-failing `MPCORE_PERIPH` entry, the three private-timer
+assertions also pass: expiry sets the event flag independently of interrupt
+enable. Hardware-census fixes additionally reject VFPv2 D=1 memory encodings
+and accept all B650–B65F SETEND aliases on ARM11.
+
+### Every remaining failing entry-run
+
+| CPU/mode | Entry | Failed assertions | Explanation |
+| --- | --- | ---: | --- |
+| ARM11 SYS | `MPCORE_PERIPH` | 7 | Three PMN1 overflow checks require instruction event 0x08; only clock event 0xFF is implemented. Four watchdog checks require mode bit 3 and Disable-register sequence state; the control mask currently drops bit 3. |
+| ARM11 USR | `VFP_VEC_BOUNCE` | 3 | Serialized VFP execution lacks the measured pretrigger instruction queue, FPINST2 capture and FP2V state. |
+| ARM11 SYS | `VFP_VEC_BOUNCE` | 3 | Same pretrigger gap in privileged execution. |
+| ARM11 SYS | `DEBUG` | 8 | CP14 comparator registers and permissions exist; fetch/data accesses do not yet match comparators and generate Monitor breakpoint/watchpoint exceptions. |
+| ARM11 SYS | `CP15_OP_SCOPE` | 8 | A single software translation per VA cannot retain two non-global ASID translations simultaneously; an instruction cache is also absent. Seven controls fail and the eighth assertion summarizes them. |
+| ARM11 SYS | `WFE_WAKE` | 1 | Initial core-1 INFO succeeds, but the C1_RELEASE completion is not observed within 60 ms. |
+| ARM11 SYS | `SMP_LITMUS` | 1 | Subsequent core-1 INFO setup times out. |
+| ARM11 SYS | `XC_PUBLISH` | 1 | Same mailbox prerequisite fails before publication trials. |
+| ARM11 SYS | `IRQ_WAKE` | 1 | Same mailbox prerequisite fails before wake trials. |
+| ARM11 SYS | `CP14_WRITE` | 1 | Same prerequisite blocks the core-1 COMMTX check. |
+| ARM11 SYS | `GIC_STATES` | 1 | Same prerequisite blocks the peer-dependent section. |
+| ARM9 SYS | `ARM9_BE_CACHE` | 7 | Six checks need dirty write-back data and discard/clean behavior; one needs stale instruction-cache contents. ARM9 currently accesses RAM directly. |
+| **Total** | **12 entry-runs** | **42** | |
+
+The secondary core **does start**. Later register snapshots locate it at
+`1FF932C8`, immediately after the service-loop WFE, with `r7=1` holding the
+last sequence number. It is not still executing the release loop at these
+snapshots. Wake/publication visibility across the Shared-WB mailbox and its
+reset sequence remains unisolated. The six failures share this prerequisite;
+they do not establish the deeper SMP, per-core COMMTX or GIC outcomes. The
+[firmware diagnostic requests](hardware-test-requests.md#runner-features-suggested-by-the-complete-emulator-run)
+include phase markers and timeout state that distinguish these possibilities.
+
+For `CP15_OP_SCOPE`, the no-operation result `II--|-|I` already exposes the
+missing simultaneous-ASID retention and stale instruction contents. The
+later undocumented scope rows remain uninterpretable because their controls
+fail; they are not independent evidence for additional undocumented behavior.
+
+### Census differences and intermediate attempts
+
+The same **721,920 records in 38 tables** were compared with physical run
+`261029-030453`, whose 369 selected entries all pass. **68 of the original
+100 completion/exception-class differences are resolved:** 2 User-MSR
+records, 10 VFP memory-decoding records and 56 SETEND alias records.
+
+The **32 remaining records** are the 16 empty-list Thumb encodings C000,
+C100, …, CF00 in ARM11 User and System preset 2. The emulator transfers no
+words. Physical hardware performs an access even for these empty lists;
+the preset-2 bases are unmapped and raise Data Abort. The physical
+load/store observations also document a User-SP store/dummy transfer and
+base-update behavior for empty lists, including pipeline-sensitive values.
+These are measured UNPREDICTABLE encodings, not an assertion that the ARM
+architecture mandates those side effects. Their exact silicon behavior
+remains an implementation gap. Result-fingerprint differences also include
+recorded timing/state observations and are tracked separately in the JSON.
+
+The load-only candidates `261029-105900` and `261029-110447` were preserved
+as **incomplete attempts**, each with 280 completed entries (277 PASS,
+3 FAIL) and no TOTAL. After `VFP_ABORT_MID`'s body, ARM11 waited in
+`PXI_sendCmd` while ARM9 waited in `TMIO_sendCommand`: a 70-block CMD25
+had response-complete status but no observed DATA_END and no ARM9 interrupt
+pending. Stable PCs and advancing frame counts established a deadlock;
+those attempts were stopped for diagnosis. They are excluded from completed
+run totals. The paired FLDMX/FSTMX candidate completes through natural
+poweroff. A separate SD-controller root cause has not been established by
+this comparison; the intermediate storage stall remains recorded evidence.
+
+### Validation and retained follow-up evidence
+
+- Code commits: `a56a98c27eb41dc88f418c2c12bfb159e04e96c5` and
+  `aff14147a39b2d82ba340ebf0e89bd8a3c540ed2`.
+- Executed production binary SHA256:
+  `dad57942a6b5edce265657219cbeb2de0b9df0aedf66b9303c40e2710667e8d8`.
+  The binary was built before the final commit; its recorded source hashes
+  match the committed code. Build identity is retained in the JSON.
+- Full Nix build/check passes, including native session tests (**45.42 s**),
+  CLI integration and all five VFP reference verifiers. Check phase:
+  **2 minutes 12 seconds**. Focused ASan/UBSan regressions cover arithmetic
+  boundary/flag vectors, User field masks, legacy loads, stored PC offsets,
+  ARM9 PID/L4/TCM/WFI, SETEND aliases, VFP padding and locked-TLB fetches.
+- FIRM and libn3ds hashes/builds match the baseline. Fresh task-specific NAND,
+  MCU/configuration and 2 GiB FAT32 SD images use the same full selection,
+  Luma 13.4 and normal input-driven chainload. The runner performs read-only
+  observations; guest code and test selection are unchanged.
+- Terminal: poweroff, CLI exit **0**, RunMarker **COMPLETE (2)**, result **0**,
+  frame **12,063**, UTC `2026-10-29T18:15:29Z`, approximately **385 s**.
+- Original NAND, SD, Boot ROM, MCU RAM, FIRM and Luma ZIP hashes remain
+  unchanged. Raw output, screenshots, scripts, integrity/build logs, source
+  hashes and a file manifest are retained under the ignored local directory
+  `reference/instruction-test-runs/261029-110910/`. NAND/ROM/SD images are
+  excluded from that evidence archive and from the commit.
+
+For planning, the remaining measured gaps suggest roughly **2–4 focused
+engineering weeks**, with the multicore integration and VFP pipeline behavior
+carrying the most uncertainty. This estimate covers the gaps listed here;
+whole-system compatibility needs its own software/boot audit. Native 3DS
+behavior remains the primary target, and GBA execution remains a stretch goal.

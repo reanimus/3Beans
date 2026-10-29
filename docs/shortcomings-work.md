@@ -6702,3 +6702,27 @@ semantics, ARM9 controls/cache visibility, and secondary-core availability.
 Six entry-runs encounter secondary-core setup/release timeouts, limiting their
 SMP coverage. This full run supplies additional conformance evidence beyond the
 original scoped source audit; GBA execution remains a stretch goal.
+
+
+## Instruction-FIRM failure resolution, 2026-10-29
+
+Commits `a56a98c` and `aff1414` fix the shared RSCS/Thumb NEG flags, User MSR
+masks, legacy ARM11 alignment, CPU-specific stored-PC offsets, VFP extended
+transfer padding/decoding, locked-TLB installation, ARM9 PID/L4/TCM/WFI and
+private-timer event flags. The fresh normal-boot run `261029-110910` completes
+all 369 entries and powers off: **357 PASS, 12 FAIL**, **42 failed assertions,
+0 unexpected exceptions**. Native/CLI/reference checks and focused sanitizers
+pass; official run integrity reports zero errors/warnings.
+
+The [follow-up report](instruction-test-run-2026-10-29.md#follow-up-357-pass-12-fail)
+and [JSON audit](instruction-test-followup-2026-10-29.json) account for every
+original failing assertion and census class difference: 202 assertions and
+24 failing entry-runs are fixed; 68 census class differences are resolved.
+Remaining work is PMU instruction events/watchdog mode, VFP pretrigger state,
+Monitor debug events, multi-ASID TLB/instruction-cache retention, ARM9 cache
+contents, empty-list silicon behavior and a six-entry core-1 mailbox
+prerequisite failure. The multicore wake/publication cause remains unisolated;
+register snapshots show a started core waiting in its service-loop WFE.
+Two incomplete load-only attempts hit a storage DATA_END stall; their evidence
+is retained separately and the paired FLDMX/FSTMX candidate completes.
+GBA remains a stretch goal.
