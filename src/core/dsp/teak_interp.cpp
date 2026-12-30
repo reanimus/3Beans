@@ -70,6 +70,18 @@ TeakInterp::TeakInterp(Core &core, DspLle &dsp): core(core), dsp(dsp) {
         initLookup();
 }
 
+void TeakInterp::reset() {
+    // Stop execution, and drop state that could divert it from the start once released
+    cycles = -1;
+    halted = false;
+    regPc = 0;
+    repAddr = -1;
+    regRepc = 0;
+    regSt[0] &= ~BIT(1); // IE
+    regMod[3] &= ~BIT(7); // IE
+    regStt[2] = 0; // Pending interrupts and block repeats
+}
+
 void TeakInterp::resetCycles() {
     // Adjust CPU cycles for a global cycle reset
     if (cycles != -1)

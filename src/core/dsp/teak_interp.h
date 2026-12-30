@@ -51,6 +51,7 @@ public:
     bool halted = false;
 
     TeakInterp(Core &core, DspLle &dsp);
+    void reset();
     void resetCycles();
     void stopCycles();
 

@@ -823,17 +823,23 @@ void DspLle::writePcfg(uint16_t mask, uint16_t value) {
         updateReadFifo();
     }
 
-    // Update the DSP backend if newly reset
-    if (!(~old & dspPcfg & BIT(0))) return;
+    // Check if the DSP reset bit changed
+    if (!((old ^ dspPcfg) & BIT(0))) return;
     core.schedule(UPDATE_RUN_FUNC, 0);
+
+    // Start LLE DSP execution once released from reset
+    if (~dspPcfg & BIT(0)) {
+        LOG_INFO("Restarting LLE DSP execution\n");
+        teak.cycles = 0;
+        return;
+    }
+
+    // Update the DSP backend if changed, or hold the DSP in reset while its code is loaded
     if (Settings::dspBackend != 0) {
         core.initDsp();
         return core.dsp->writePcfg(mask, value);
     }
-
-    // Reset LLE DSP if the backend is unchanged
-    LOG_INFO("Restarting LLE DSP execution\n");
-    teak.cycles = teak.regPc = 0;
+    teak.reset();
 }
 
 void DspLle::writePsem(uint16_t mask, uint16_t value) {

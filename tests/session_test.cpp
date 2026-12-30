@@ -13699,6 +13699,33 @@ static void testSdRegisterReadEnd(ScriptSession& session) {
         check(!(sd.readIrqStatus() & BIT(2)), "Late SD register drain ended the read twice");
     }
 }
+static void testDspResetHold(ScriptSession& session) {
+    // PCFG.0 holds the DSP in reset while its code is loaded; it starts from zero
+    // when released. Running early executes whatever was there before.
+    const int backend = Settings::dspBackend;
+    Settings::dspBackend = 0;
+    session.start(true);
+    auto& core = *session.core;
+    core.shouldYield = nullptr;
+    for (int i = 0; i < MAX_CPUS; ++i) core.arms[i].halt(0xFF);
+    for (unsigned i = 0; i < 16; ++i)
+        core.memory.write<uint8_t>(ARM11A, 0x10140000 + i, 0x81 | ((i & 7) << 2));
+    auto pcfg = [&](uint16_t value) { core.memory.write<uint16_t>(ARM11A, 0x10203008, value); };
+    for (int pass = 0; pass < 2; ++pass) { // The second pass resets a running DSP.
+        pcfg(1);
+        for (uint32_t i = 0; i < 0x20000; i += 4) core.memory.write<uint32_t>(ARM11A, 0x1FF00000 + i, 0); // NOP
+        core.runFrame(); core.runFrame();
+        auto& teak = static_cast<DspLle*>(core.dsp)->teak;
+        check(teak.cycles == uint64_t(-1) && teak.regPc == 0, "DSP executed while held in reset");
+        teak.interrupt(0);
+        check(teak.cycles == uint64_t(-1) && teak.regPc == 0, "Interrupt started a DSP held in reset");
+        pcfg(0);
+        core.runFrame(); core.runFrame();
+        check(teak.cycles != uint64_t(-1) && teak.regPc != 0, "DSP did not start when released from reset");
+    }
+    Settings::dspBackend = backend;
+    session.start(true);
+}
 static void testColdSdRead(ScriptSession& session) {
     // open_agb_firm reads through controller 1 without issuing CMD16 first.
     // Exercise both controllers on fresh cores, including FIFO/IRQ completion.
@@ -13897,6 +13924,7 @@ int main(int argc, char** argv) {
         testSdCardState(session);
         testColdSdRead(session);
         testSdRegisterReadEnd(session);
+        testDspResetHold(session);
         testSchedulerCallbackCancellation(session);
         testGpioRegisters(session);
         testMcuGpio(session);

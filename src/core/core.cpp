@@ -292,7 +292,7 @@ void Core::rebootSystem() {
 
 void Core::updateRunFunc() {
     // Swap out the run function based on ARM11 cores 2/3 and DSP backend
-    bool dspOff = (dspCurrent == 1 || ((DspLle*)dsp)->teak.cycles == -1);
+    bool dspOff = (dspCurrent == 1 || (((DspLle*)dsp)->teak.cycles == -1 && !((DspLle*)dsp)->teak.halted));
     bool extraCores = (interrupts.cfg11MpBootcnt[0] | interrupts.cfg11MpBootcnt[1]) & BIT(4);
     if (debugging) {
         if (extraCores) runFunc = dspOff ? &ArmInterp::runFrame<true, false, true> : &ArmInterp::runFrame<true, true, true>;
