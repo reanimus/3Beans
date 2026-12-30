@@ -13584,6 +13584,42 @@ static void testSdCardState(ScriptSession& session) {
     session.start(true);
 }
 
+static void testSdRegisterReadEnd(ScriptSession& session) {
+    // Card register data ends on the bus even if the host never reads it, as
+    // GodMode9 does with CMD6. Draining the FIFO must not signal it again.
+    struct Read { uint16_t command; bool app; unsigned words; };
+    for (int controller = 0; controller < 2; ++controller)
+    for (const Read& read : {Read{6, false, 16}, Read{0x40 | 13, true, 16}, Read{0x40 | 51, true, 2}})
+    for (bool drain : {false, true}) {
+        session.start(true);
+        auto& core = *session.core;
+        auto& sd = core.sdMmcs[controller];
+        for (int i = 0; i < MAX_CPUS; ++i) core.arms[i].halt(0xFF);
+        auto send = [&](uint16_t command, uint32_t argument) {
+            sd.writeCmdParam(UINT32_MAX, argument); sd.writeCmd(UINT16_MAX, command);
+        };
+        sd.writeDataCtl(UINT16_MAX, 2);
+        sd.writeData32Blklen(UINT16_MAX, read.words * 4);
+        send(7, 0x10000); // Transfer state
+        if (read.app) send(55, 0x10000);
+        sd.writeIrqStatus(UINT32_MAX, 0);
+        send(read.command, 0x80FFFFF1);
+        check((sd.readData32Irq() & BIT(8)) && !(sd.readIrqStatus() & BIT(2)),
+              "SD register read did not fill the FIFO before ending");
+        if (drain) {
+            for (unsigned i = 0; i < read.words; ++i) sd.readData32Fifo();
+            check(sd.readIrqStatus() & BIT(2), "Draining an SD register read did not end it");
+            sd.writeIrqStatus(UINT32_MAX, 0);
+        }
+        core.runFrame();
+        check(bool(sd.readIrqStatus() & BIT(2)) != drain,
+              drain ? "Drained SD register read ended twice" : "Unread SD register data never ended");
+        if (drain) continue;
+        sd.writeIrqStatus(UINT32_MAX, 0);
+        for (unsigned i = 0; i < read.words; ++i) sd.readData32Fifo();
+        check(!(sd.readIrqStatus() & BIT(2)), "Late SD register drain ended the read twice");
+    }
+}
 static void testColdSdRead(ScriptSession& session) {
     // open_agb_firm reads through controller 1 without issuing CMD16 first.
     // Exercise both controllers on fresh cores, including FIFO/IRQ completion.
@@ -13781,6 +13817,7 @@ int main(int argc, char** argv) {
         testCpuInterfaceAliases(*session.core);
         testSdCardState(session);
         testColdSdRead(session);
+        testSdRegisterReadEnd(session);
         testSchedulerCallbackCancellation(session);
         testGpioRegisters(session);
         testMcuGpio(session);

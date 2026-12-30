@@ -212,6 +212,16 @@ void SdMmc::prepareRead() {
     transferLength = transferHc ? 512 : card().blockLength;
     transferWrite = false;
     firstReadBlock = true;
+    registerRead = false;
+}
+
+void SdMmc::scheduleRegisterEnd() {
+    // DATAEND marks the end of the data block from the card (GBATEK), not of the
+    // host draining the FIFO; GodMode9 never reads its CMD6 data. Allow for the
+    // CRC and end bit after the last data. Draining the FIFO first ends it sooner.
+    registerRead = true;
+    unsigned divider = (sdClockCtl & 0xFF) ? (sdClockCtl & 0xFF) * 4 : 2;
+    core.schedule(Task(SDMMC0_READ_BLOCK + id), 17 * divider * 4);
 }
 
 void SdMmc::prepareWrite() {
@@ -369,6 +379,10 @@ void SdMmc::pushLongResponse(const uint32_t words[4]) {
 
 void SdMmc::readBlock() {
     if (!transferActive || !(sdSoftReset & 1)) return;
+    if (registerRead) {
+        transferActive = false;
+        return sendInterrupt(2);
+    }
     uint32_t len = transferLength;
     uint64_t offset = transferHc ? curAddress << 9 : curAddress;
     uint32_t errors = transferError(curAddress, len, transferPort, transferHc, false);
@@ -647,6 +661,7 @@ void SdMmc::sdStatus() {
     for (int i = 0; i < 16; i++)
         pushFifo(0);
     pushCardStatus();
+    scheduleRegisterEnd();
 }
 
 void SdMmc::sdSendOpCond() {
@@ -675,6 +690,7 @@ void SdMmc::getScr() {
     pushFifo(0);
     pushCardStatus();
     core.ndma.setDrq(0x6 + id);
+    scheduleRegisterEnd();
 }
 
 void SdMmc::switchFunction() {
@@ -708,6 +724,7 @@ void SdMmc::switchFunction() {
             (uint32_t(data[i + 2]) << 16) | (uint32_t(data[i + 3]) << 24));
     pushCardStatus();
     core.ndma.setDrq(0x6 + id);
+    scheduleRegisterEnd();
 }
 
 uint16_t SdMmc::readData16Fifo() {

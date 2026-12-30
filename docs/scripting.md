@@ -756,6 +756,11 @@ and reports 25/50 MHz according to the selected mode. The SD SCR reports SD 2.00
 1-bit and 4-bit bus support. This is a partial protocol model, not full SD 2.00
 conformance.
 
+CMD6, ACMD13 and ACMD51 data ends with DATAEND shortly after it reaches the FIFO,
+even if the host never reads it, or once the FIFO is drained if that happens first.
+GBATEK describes DATAEND as marking the end of the data block; GodMode9 relies on it
+by ignoring its CMD6 data. Sector reads still end only when the FIFO is drained.
+
 Selection is shared between controllers, survives host-controller reset, and
 returns to default on CMD0. CMD6 outside transfer state, with reserved argument
 bits set, or on the legacy MMC profile returns card-status ILLEGAL_COMMAND.

@@ -115,8 +115,10 @@ private:
     int transferPort = 0;
     uint32_t transferLength = 512;
     bool transferHc = false, transferWrite = false, firstReadBlock = true;
+    bool registerRead = false; // Card register data, already in the FIFO
     void abortTransfer();
     void prepareRead();
+    void scheduleRegisterEnd();
     void prepareWrite();
     void clearFifos();
     uint16_t sdClockCtl = 0, sdOption = 0x40EE, sdStopAction = 0, sdSoftReset = 7;
