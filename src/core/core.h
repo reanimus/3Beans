@@ -31,6 +31,7 @@
 #include "defines.h"
 #include "settings.h"
 #include "boot_config.h"
+#include "reboot_state.h"
 #include "arm/arm_interp.h"
 #include "arm/cp15.h"
 #include "arm/interrupts.h"
@@ -218,10 +219,15 @@ public:
     std::vector<Event> events;
     uint64_t globalCycles = 0;
 
-    Core(std::string &cartPath, std::function<void()> *contextFunc = nullptr, const BootConfig &config = BootConfig());
+    Core(std::string &cartPath, std::function<void()> *contextFunc = nullptr, const BootConfig &config = BootConfig(),
+        const RebootState *retained = nullptr);
     ~Core();
 
     void runFrame() { (*runFunc)(*this); }
+    // Collect what survives the pending MCU reboot request, and the
+    // configuration of the hardware that should come back up.
+    RebootState retainState();
+    BootConfig rebootConfig() const;
     void schedule(Task task, uint64_t cycles);
     void cancel(Task task);
     void initDsp();

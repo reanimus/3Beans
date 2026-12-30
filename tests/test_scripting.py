@@ -943,10 +943,17 @@ with tempfile.TemporaryDirectory(prefix='3beans-scripting-') as directory:
             local reason = value & 1 ~= 0 and 'poweroff' or 'reboot'
             assert(emu:runFrame() == reason)
             local cycle = emu:currentCycle()
-            assert(emu:getCPU('ARM9'):step() == reason)
-            assert(emu:runFrame() == reason)
-            assert(emu:currentCycle() == cycle)
-            assert(not pcall(function() emu:resume() end))
+            assert(emu:currentCycle() == cycle and emu:getPowerRequest() == value)
+            if reason == 'poweroff' then
+                assert(emu:getCPU('ARM9'):step() == reason)
+                assert(emu:runFrame() == reason)
+                assert(emu:currentCycle() == cycle)
+                assert(not pcall(function() emu:resume() end))
+            else
+                -- The next advance re-enters boot and execution carries on.
+                assert(emu:runFrame() == 'frame')
+                assert(emu:currentCycle() > cycle and emu:getPowerRequest() == 0)
+            end
             emu:reset()
         end
         assert(off == 2 and reboot == 2)

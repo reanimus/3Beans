@@ -244,17 +244,28 @@ void ScriptSession::start(bool reset) {
     config.forceSoftware = headless || !context;
     config.audioPacing = !headless;
     bool existed = bool(core);
+    bootedCart = cartPath;
+    replaceCore(config);
+    pause();
+    attach();
+    if (changed)
+        changed();
+    emit(existed ? "reset" : "start");
+}
+void ScriptSession::replaceCore(const BootConfig& config, const RebootState* retained) {
     // Validation precedes replacement; never keep stale host pointers on failure.
     {
         std::lock_guard<std::mutex> consumers(consumerMutex);
         core.reset();
-        if (changed)
+        if (changed && !retained)
             changed();
         try {
-            core.reset(new Core(cartPath, context, config));
+            core.reset(new Core(bootedCart, context, config, retained));
         } catch (...) {
             autoRun = false;
             paused = true;
+            if (changed && retained)
+                changed();
             throw ScriptHostError(ScriptHostError::Boot, "Core initialization failed");
         }
     }
@@ -264,11 +275,14 @@ void ScriptSession::start(bool reset) {
     dmaOverflow = false;
     stepCpu = -1;
     powerNotified = false;
-    pause();
+}
+void ScriptSession::rebootGuest() {
+    // Re-enter the boot source with the paths and cartridge the guest was
+    // started with; path overrides changed since then still wait for reset().
+    BootConfig config = core->rebootConfig();
+    RebootState retained = core->retainState();
+    replaceCore(config, &retained);
     attach();
-    if (changed)
-        changed();
-    emit(existed ? "reset" : "start");
 }
 void ScriptSession::stop() {
     std::lock_guard<std::recursive_mutex> lock(mutex);
@@ -292,8 +306,8 @@ void ScriptSession::pause() {
     autoRun = false;
 }
 void ScriptSession::resume() {
-    if (requireCore().i2c.powerRequest())
-        throw std::runtime_error("Guest requested power-off or reboot; reset the emulator before resuming");
+    if (requireCore().i2c.powerRequest() & 1)
+        throw std::runtime_error("Guest requested power-off; reset the emulator before resuming");
     paused = false;
     autoRun = true;
 }
@@ -304,7 +318,8 @@ std::string ScriptSession::handlePowerRequest() {
     // For simultaneous requests, power-off takes precedence for the stop reason;
     // getPowerRequest() preserves all bits without claiming hardware priority.
     std::string reason = (request & 1) ? "poweroff" : "reboot";
-    pause();
+    // A powered-off console stays off; a reboot continues on the next advance.
+    if (request & 1) pause();
     if (!powerNotified) {
         powerNotified = true;
         emit(reason);
@@ -402,8 +417,11 @@ std::string ScriptSession::advance(int cpu, unsigned timeoutMs) {
     uint64_t frame;
     {
         std::lock_guard<std::recursive_mutex> lock(mutex);
+        if (uint8_t request = requireCore().i2c.powerRequest()) {
+            if ((request & 1) || !powerNotified) return handlePowerRequest();
+            rebootGuest();
+        }
         Core& c = requireCore();
-        if (c.i2c.powerRequest()) return handlePowerRequest();
         if (cpu == ARM11C || cpu == ARM11D)
             if (!c.n3dsMode)
                 throw std::runtime_error("CPU is unavailable on Old 3DS");

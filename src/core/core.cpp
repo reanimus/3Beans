@@ -34,7 +34,8 @@ void Core::unknownRegister(const char* space, CpuId cpu, uint32_t address, unsig
     LOG_WARN("%s\n", message);
 }
 
-Core::Core(std::string &cartPath, std::function<void()> *contextFunc, const BootConfig &config): bootConfig(config), aes(*this), arms { ArmInterp(*this, ARM11A),
+Core::Core(std::string &cartPath, std::function<void()> *contextFunc, const BootConfig &config,
+        const RebootState *retained): bootConfig(config), aes(*this), arms { ArmInterp(*this, ARM11A),
         ArmInterp(*this, ARM11B), ArmInterp(*this, ARM11C), ArmInterp(*this, ARM11D), ArmInterp(*this, ARM9) },
         cartridge(*this, cartPath), cdmas { Cdma(*this, CDMA0), Cdma(*this, CDMA1), Cdma(*this, XDMA) }, cp15(*this),
         csnd(*this), gpu(*this, contextFunc), i2c(*this), input(*this), interrupts(*this), legacy(*this), memory(*this),
@@ -48,6 +49,16 @@ Core::Core(std::string &cartPath, std::function<void()> *contextFunc, const Boot
 
     // Run any other post-construction initializers
     if (!memory.init()) throw ERROR_BOOTROM;
+    if (retained) {
+        // Restore before the DSP or a direct FIRM boot can touch memory
+        memory.restoreState(*retained);
+        i2c.restoreState(*retained);
+        input.restoreHost(retained->input);
+        std::copy(retained->itcm.begin(), retained->itcm.end(), cp15.itcm);
+        std::copy(retained->dtcm.begin(), retained->dtcm.end(), cp15.dtcm);
+        frameCounter = retained->frameCounter;
+        elapsedCycles = retained->elapsedCycles;
+    }
     for (int i = 0; i < MAX_CPUS; i++)
         arms[i].init();
     initDsp();
@@ -201,6 +212,40 @@ void Core::endFrame() {
     schedule(END_FRAME, 268111856 / 60);
 }
 
+RebootState Core::retainState() {
+    // Finish outstanding GPU writes before RAM is captured
+    gpu.syncRender(true);
+    uint8_t request = i2c.powerRequest();
+    bool full = request & BIT(1);
+
+    // A full reboot asserts FCRAM_RESET, as does a normal one in NTR mode.
+    // Contents are undefined afterwards on hardware; they are cleared here.
+    RebootState state;
+    memory.saveState(state, !full && !(request & BIT(3)) && !i2c.ntrMode());
+    // RESET1 also discards CFG9_BOOTENV; RESET2 alone preserves it.
+    if (full) state.bootenv = 0;
+    i2c.saveState(state);
+    state.input = input.saveHost();
+    state.itcm.assign(cp15.itcm, cp15.itcm + sizeof(cp15.itcm));
+    state.dtcm.assign(cp15.dtcm, cp15.dtcm + sizeof(cp15.dtcm));
+
+    // The MCU holds the reset lines for 5ms
+    state.frameCounter = frameCounter;
+    state.elapsedCycles = currentCycle() + 268111856 / 200;
+    return state;
+}
+
+BootConfig Core::rebootConfig() const {
+    // Pin the detected model, and keep the SD card as it currently is
+    BootConfig config = bootConfig;
+    config.systemType = n3dsMode ? 2 : 1;
+    config.sdInserted = sdMmcs[0].isCardInserted();
+    config.sdWriteProtected = sdMmcs[0].isCardWriteProtected();
+    return config;
+}
+
+// In-place alternative to retainState(), currently not scheduled by anything:
+// the component resets do not cover all state, so a new core is built instead.
 void Core::rebootSystem() {
     // Reset individual components
     aes.reset();

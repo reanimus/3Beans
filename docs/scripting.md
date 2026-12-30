@@ -616,8 +616,8 @@ These checks do not establish full crypto/NAND functionality or GBA game support
 | `emu:pause()` / `resume()` | Pause execution / enable continuous desktop execution |
 | `emu:runFrame()` | Advance to the next completed frame; return `"frame"`, `"paused"`, `"poweroff"`, or `"reboot"` |
 | `cpu:step([timeoutMs])` | Advance until this CPU executes one instruction; return `"step"`, `"paused"`, `"timeout"`, `"poweroff"`, or `"reboot"`; default 1000 ms |
-| `emu:getPowerRequest()` | First MCU system-power command byte, or zero if none; reset clears it |
-| `emu:currentFrame()` / `currentCycle()` | Frame and master-clock counts since boot/reset |
+| `emu:getPowerRequest()` | First MCU system-power command byte, or zero if none; reset or the reboot itself clears it |
+| `emu:currentFrame()` / `currentCycle()` | Frame and master-clock counts since boot/reset, continuing across guest reboots |
 | `emu:frequency()` / `frameCycles()` | Master clock frequency and integer cycles per frame |
 | `emu:loadFile(path)` | Select a cartridge and reboot; returns true |
 | `emu:loadFirm(path)` | Select a host homebrew FIRM and reboot; returns true |
@@ -1393,27 +1393,42 @@ these are not measured cold-reset values.
 
 ### MCU power requests
 
-A write to MCU register `0x20` with bit 0 (power-off), bit 1 (full reboot), or
-bit 2 (normal reboot) ends guest execution after the requesting instruction.
-These bits follow the [3dbrew MCU register description](https://www.3dbrew.org/wiki/I2C_Registers#Device_0).
-The core remains available for inspecting registers, memory, and screenshots.
-`runFrame()` and `cpu:step()` return `"poweroff"` or `"reboot"`, including on
-subsequent calls, and continuous desktop execution pauses. This is a normal run
-termination, not a script error.
+A write to MCU register `0x20` follows the
+[3dbrew MCU register description](https://www.3dbrew.org/wiki/I2C_Registers#Device_0):
 
-The corresponding callback runs once per core lifetime, outside the CPU/MMIO
-call stack, when advancement observes the request. Requests written by Lua are
-observable immediately through `getPowerRequest()`; their callbacks are deferred
-until the next advancement. Callbacks may inspect the raw command to distinguish
-full and normal reboot. For a command with both power-off and reboot bits,
-the emulator reports `"poweroff"` and retains the full byte; this is an emulator
-reporting convention, not a claim about hardware priority. The first request wins.
+| Bit | Request | Effect |
+|---|---|---|
+| 0 | Power-off | Ends the run |
+| 1 | Full reboot | Clears FCRAM and `CFG9_BOOTENV`, then re-enters boot |
+| 2 | Normal reboot | Preserves FCRAM and `CFG9_BOOTENV`, then re-enters boot; FCRAM is cleared in NTR mode |
+| 3 | FCRAM reset | Clears FCRAM; alone, the guest keeps running |
+| 4 | Entering sleep mode | Accepted without effect; the MCU watchdog is not emulated |
 
-`resume()` rejects a terminated core; use `reset()` or stop/start explicitly
-outside the callback to begin another run. This does not emulate the hardware's
-reset delays, retained-register differences between reboot types, or automatic
-re-entry through the boot ROMs. Bit 3 (FCRAM-only reset), bit 4 (sleep notification),
-and reserved bits are not implemented and do not independently end a run.
+NTR mode means a running DS-mode legacy session with MCU register `0x02` bit 6 clear.
+FCRAM contents after its reset are undefined on hardware; the emulator zeroes them.
+
+Requests in bits 0-2 stop the guest after the requesting instruction. `runFrame()`
+and `cpu:step()` return `"poweroff"` or `"reboot"`, and the matching callback runs
+once per request, outside the CPU/MMIO call stack. The requesting core remains
+available for inspecting registers, memory, and screenshots. Requests written by Lua
+are observable immediately through `getPowerRequest()`; their callbacks are deferred
+until the next advancement. The first request wins. For a command with both power-off
+and reboot bits, the emulator reports `"poweroff"` and retains the full byte; this is
+an emulator convention, not a claim about hardware priority.
+
+After `"poweroff"`, further advances return the same reason and `resume()` is rejected;
+use `reset()` or stop/start outside the callback to begin another run. Continuous
+desktop execution unloads the core once the callback returns, as with Stop.
+
+After `"reboot"`, the next advance performs the reboot and continues, so a loop that
+ignores the reason, and continuous desktop execution, follow the guest through it. The
+guest re-enters its original boot source: the boot ROMs, or the FIRM override if it was
+started with one. Paths and cartridge are those of the running guest; overrides changed
+since still wait for `reset()`. Internal RAM, VRAM, TCMs, MCU RAM, held input, frame and
+cycle counts carry over, and the cycle count includes the 5 ms reset pulse. All other
+state is reset. Retaining internal RAM and TCMs, and resetting the remaining MCU
+registers, are assumptions rather than hardware measurements. The MCU's own register
+reinitialization 100 ms later is not modelled separately.
 
 ```lua
 callbacks:add("reboot", function()
@@ -1433,6 +1448,7 @@ This inventory describes emulator behavior, not complete MCU hardware support.
 | Registers | Emulated behavior |
 |---|---|
 | `00–01` | Fixed firmware version bytes `13 41` |
+| `02` | TWL/NTR mode flags in bits 5–7, cleared by a reboot; reset-event bits 0–1 read as zero |
 | `0B` | Fixed battery percentage: 100 |
 | `0F` | Shell-open bit and current panel/backlight power bits |
 | `10–13` | Interrupt flags; reads clear the corresponding byte |

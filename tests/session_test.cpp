@@ -12887,6 +12887,11 @@ static void testPdcRegisters(ScriptSession& session) {
           "PDC reset retained timing or LUT state");
 }
 
+static uint8_t i2cReadMcu(Core& core, uint8_t reg) {
+    i2cSend(core, 0x4A, 0x82); i2cSend(core, reg, 0x80); i2cSend(core, 0x4B, 0x82);
+    core.memory.write<uint8_t>(ARM9, 0x10144001, 0xA1);
+    return core.memory.read<uint8_t>(ARM9, 0x10144000);
+}
 static void testMcuPower(ScriptSession& session) {
     for (CpuId id : {ARM9, ARM11A})
     for (bool stepping : {false, true})
@@ -12915,22 +12920,95 @@ static void testMcuPower(ScriptSession& session) {
         check(session.advance(stepping ? int(id) : -1) == reason, "MCU power stop reason missing");
         check(core.i2c.powerRequest() == request && cpu.debugPc() == code + 4,
               "Power request did not stop at the requesting instruction");
-        check(!session.autoRun && core.memory.read<uint32_t>(id, marker) == 0,
-              "Guest executed past power request");
+        check(core.memory.read<uint32_t>(id, marker) == 0, "Guest executed past power request");
         uint64_t cycle = core.currentCycle();
         core.runFrame(); // Core callers must not bypass the terminal state.
         check(core.currentCycle() == cycle && cpu.debugPc() == code + 4,
               "Direct core execution bypassed power request");
-        check(session.advance() == reason && session.advance(id) == reason,
-              "Power reason was not retained");
         i2cWrite(core, 0x4A, 0x20, request == 1 ? 4 : 1);
         check(core.i2c.powerRequest() == request, "A later request overwrote the first");
+        if (!(request & 1)) continue; // Reboots carry on; see testGuestReboot.
+        check(!session.autoRun && session.advance() == reason && session.advance(id) == reason,
+              "Power reason was not retained");
         bool rejected = false;
         try { session.resume(); } catch (const std::runtime_error&) { rejected = true; }
         check(rejected, "Resume bypassed a terminal power request");
     }
     session.start(true);
     check(!session.core->i2c.powerRequest(), "Reset retained the power request");
+}
+
+static void testGuestReboot(ScriptSession& session) {
+    const int system = session.systemType;
+    struct Case { uint8_t request; bool ds, twl, keepFcram, keepBootenv; };
+    const Case cases[] = {
+        {4, false, false, true, true},   // Native mode, whatever the TWL flag says
+        {4, true, true, true, true},     // DSi mode
+        {4, true, false, false, true},   // DS mode also resets FCRAM
+        {12, false, false, false, true}, // Explicit FCRAM reset alongside
+        {2, false, false, false, false}, // Full reboot
+        {6, false, false, false, false},
+    };
+    for (int model : {1, 2}) for (const Case& test : cases) {
+        session.systemType = model; session.start(true);
+        auto& old = *session.core;
+        old.memory.write<uint32_t>(ARM9, 0x10010000, 0xB007);
+        const std::pair<CpuId, uint32_t> ram[] = {{ARM9, 0x08000100}, {ARM11A, 0x18000100},
+            {ARM11A, 0x1FF80100}, {ARM11A, 0x20000100}, {ARM11A, 0x27FFFFFC}};
+        for (auto& word : ram) old.memory.write<uint32_t>(word.first, word.second, word.second ^ 0x5A5A5A5A);
+        if (test.ds) {
+            old.memory.write<uint32_t>(ARM9, 0x10018000, 1);
+            old.memory.write<uint32_t>(ARM11A, 0x10141100, 0x8000);
+        }
+        i2cWrite(old, 0x4A, 0x02, test.twl ? 0x43 : 3);
+        i2cWrite(old, 0x4A, 0x60, 5); i2cWrite(old, 0x4A, 0x61, 0xA0 + test.request);
+        // State that must not leak into the next boot.
+        old.cp15.writeReg(ARM11A, 13, 0, 1, 0x1234);
+        old.interrupts.writeCfg11MpBootcnt(3, 1);
+        old.input.pressKey(3); old.input.setScriptKeys(1);
+        const uint64_t cycle = old.currentCycle(), frame = old.frameCounter;
+
+        i2cWrite(old, 0x4A, 0x20, test.request);
+        session.resume(); // A pending reboot does not prevent resuming.
+        check(session.advance() == "reboot" && session.autoRun && session.core.get() == &old,
+              "Reboot was not reported from the old core");
+        check(session.advance(ARM9) == "step", "Guest did not run after rebooting");
+
+        auto& core = *session.core;
+        check(!core.i2c.powerRequest() && core.n3dsMode == (model == 2), "Rebooted core has the wrong state");
+        check(core.arms[ARM9].debugPc() >= 0xFFFF0000 && core.arms[ARM11A].debugPc() < 0x20000,
+              "Reboot did not re-enter the boot ROMs");
+        check(core.memory.read<uint32_t>(ARM9, 0x10010000) == (test.keepBootenv ? 0xB007U : 0U),
+              "CFG9_BOOTENV retention mismatch");
+        for (auto& word : ram)
+            check(core.memory.read<uint32_t>(word.first, word.second) ==
+                (word.second < 0x20000000 || test.keepFcram ? word.second ^ 0x5A5A5A5A : 0U),
+                "RAM retention mismatch across reboot");
+        check(core.cp15.readReg(ARM11A, 13, 0, 1) == 0 && !core.interrupts.cfg11MpBootcnt[1],
+              "CPU state leaked across reboot");
+        check(core.input.readHidPad() == (0xFFF & ~(BIT(3) | BIT(0))), "Held keys were lost across reboot");
+        check(core.frameCounter == frame && core.currentCycle() >= cycle + 268111856 / 200,
+              "Reboot rewound time or skipped the reset delay");
+        i2cWrite(core, 0x4A, 0x60, 5);
+        check(i2cReadMcu(core, 0x61) == 0xA0 + test.request, "MCU RAM was lost across reboot");
+        check(i2cReadMcu(core, 0x02) == 0, "TWL MCU registers survived reboot");
+        check(session.advance() == "frame", "Rebooted guest did not complete a frame");
+    }
+
+    // FCRAM reset and the sleep signal alone leave the guest running.
+    session.systemType = 2; session.start(true);
+    auto& core = *session.core;
+    core.memory.write<uint32_t>(ARM11A, 0x20000100, 0x12345678);
+    core.memory.write<uint32_t>(ARM11A, 0x18000100, 0x12345678);
+    i2cWrite(core, 0x4A, 0x20, 0x10);
+    check(!core.i2c.powerRequest() && core.memory.read<uint32_t>(ARM11A, 0x20000100) == 0x12345678,
+          "Sleep signal had a visible effect");
+    uint32_t tag = core.memory.memMap11[0x20000].tag;
+    i2cWrite(core, 0x4A, 0x20, 0x08);
+    check(!core.i2c.powerRequest() && !core.memory.read<uint32_t>(ARM11A, 0x20000100) &&
+        core.memory.read<uint32_t>(ARM11A, 0x18000100) == 0x12345678 &&
+        core.memory.memMap11[0x20000].tag != tag, "FCRAM-only reset failed");
+    session.systemType = system; session.start(true);
 }
 
 static void i2cReadStart(Core& core, uint8_t device, uint8_t reg) {
@@ -13824,6 +13902,7 @@ int main(int argc, char** argv) {
         testTouchCodec(session);
         testPowerButton(session);
         testMcuPower(session);
+        testGuestReboot(session);
         testGpuIrqSummary(session);
         testGpuInterruptLines(session);
         testPdcPeriodicIrq(session);

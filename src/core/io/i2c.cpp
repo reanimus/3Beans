@@ -46,8 +46,24 @@ void I2c::reset() {
     memset(i2cBusData, 0, sizeof(i2cBusData));
     memset(i2cBusCnt, 0, sizeof(i2cBusCnt));
     mcuIrqFlags = mcuIrqMask = mcuRamIdx = 0;
-    mcuPowerRequest = 0;
+    mcuPowerRequest = mcuTwlFlags = 0;
     mcuInc = false;
+}
+
+bool I2c::ntrMode() const {
+    // The MCU flag alone also reads as NTR in native mode, so check for a DS/DSi session
+    return core.legacy.dsRunning() && !(mcuTwlFlags & BIT(6));
+}
+
+void I2c::saveState(RebootState &state) const {
+    // The MCU itself stays powered, including its RAM
+    state.mcuRam.assign(mcuRamData, mcuRamData + sizeof(mcuRamData));
+    state.mcuRamDirty = ramDirty;
+}
+
+void I2c::restoreState(const RebootState &state) {
+    std::copy(state.mcuRam.begin(), state.mcuRam.end(), mcuRamData);
+    ramDirty = state.mcuRamDirty;
 }
 
 void I2c::updateMcuRam() {
@@ -102,6 +118,7 @@ uint8_t I2c::readMcu() {
     switch (address) {
         case 0x00: return 0x13; // Version high
         case 0x01: return 0x41; // Version low
+        case 0x02: return mcuTwlFlags; // No RTC or watchdog reset events
         case 0x0B: return 0x64; // Battery percent
         case 0x0F: return 0x02 | mcuLcdState; // Shell open and LCD power status
         case 0x10: return readMcuIrqFlags(0);
@@ -144,6 +161,7 @@ void I2c::writeMcu(uint8_t value) {
 
     // Write to an MCU register at the address
     switch (address) {
+        case 0x02: mcuTwlFlags = value & 0xE0; return;
         case 0x18: return writeMcuIrqMask(0, value);
         case 0x19: return writeMcuIrqMask(1, value);
         case 0x1A: return writeMcuIrqMask(2, value);
@@ -206,11 +224,15 @@ void I2c::writeMcuIrqMask(int i, uint8_t value) {
 }
 
 void I2c::writeMcuPowerCnt(uint8_t value) {
-    // Bits 0/1/2 request power-off/full reboot/normal reboot. Preserve
-    // the raw command for automation; do not destroy the core in an I/O handler.
-    if ((value & 7) && !mcuPowerRequest) mcuPowerRequest = value;
-    else if (value & 0xF8)
-        LOG_WARN("Unhandled MCU power control bits: 0x%X\n", value & 0xF8);
+    // Bits 0/1/2 request power-off/full reboot/normal reboot. Latch the raw
+    // command; the host replaces the core outside of this I/O handler.
+    if (mcuPowerRequest) return;
+    if (value & 7) mcuPowerRequest = value;
+    else if (value & BIT(3)) core.memory.resetFcram();
+
+    // Bit 4 only prepares the MCU watchdog for sleep mode, which isn't emulated
+    if (value & 0xE0)
+        LOG_WARN("Unhandled MCU power control bits: 0x%X\n", value & 0xE0);
 }
 
 void I2c::writeMcuLcdPower(uint8_t value) {

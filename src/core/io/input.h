@@ -22,6 +22,7 @@
 #include <cstdint>
 
 class Core;
+struct HostInputState;
 
 class Input {
 public:
@@ -70,6 +71,8 @@ public:
     void setScriptStick(int x, int y, bool active);
     void setScriptHome(bool pressed);
     void clearScriptInput();
+    HostInputState saveHost() const;
+    void restoreHost(const HostInputState &state);
 
     void writeSpiFifoCnt(uint32_t mask, uint32_t value);
     void writeSpiFifoSelect(uint32_t mask, uint32_t value);

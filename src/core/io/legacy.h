@@ -19,6 +19,7 @@ public:
     uint32_t readFifo(uint32_t address, unsigned width);
     void queueFrame(unsigned screen, const uint8_t* bytes, size_t size);
     void clearFrames();
+    bool dsRunning() const { return mode == 1 && (boot & 0x8000); }
     void update(unsigned screen);
     void ackRequest(unsigned peripheral);
 

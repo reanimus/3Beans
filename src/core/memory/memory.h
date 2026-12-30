@@ -47,6 +47,7 @@
 #define IO_PARAMS8 data << (base << 3)
 
 class Core;
+struct RebootState;
 
 struct MemMap {
     uint8_t *read, *write;
@@ -62,6 +63,10 @@ public:
     ~Memory();
     bool init();
     void reset();
+
+    void saveState(RebootState &state, bool keepFcram) const;
+    void restoreState(const RebootState &state);
+    void resetFcram();
 
     void loadOtp(const uint32_t *data);
     void invalidateRange(uint32_t base, uint32_t offset, uint32_t length);

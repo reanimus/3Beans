@@ -201,7 +201,8 @@ void b3Frame::runCore() {
             if (command) command();
             else if (session.autoRun.load()) {
                 auto next = std::chrono::steady_clock::now() + std::chrono::microseconds(16667);
-                session.advance();
+                // Unload a console that powered itself off, as with the stop button
+                if (session.advance() == "poweroff") session.stop();
                 bool limit; { std::lock_guard<std::recursive_mutex> lock(mutex); limit = Settings::fpsLimiter; }
                 if (limit) {
                     std::unique_lock<std::mutex> lock(queueMutex);

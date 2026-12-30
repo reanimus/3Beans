@@ -23,6 +23,7 @@
 #include "../defines.h"
 
 class Core;
+struct RebootState;
 
 class I2c {
 public:
@@ -36,6 +37,9 @@ public:
     void resetLcd();
     bool lcdPowered(int i) const;
     uint8_t powerRequest() const { return mcuPowerRequest; }
+    bool ntrMode() const;
+    void saveState(RebootState &state) const;
+    void restoreState(const RebootState &state);
 
     uint8_t readBusData(int i) { return i2cBusData[i]; }
     uint8_t readBusCnt(int i) { return i2cBusCnt[i]; }
@@ -52,6 +56,7 @@ private:
     CpuId accessCpu = ARM9;
     bool mcuInc = false;
     bool ramDirty = false;
+    uint8_t mcuTwlFlags = 0; // MCU 0x02 bits 5:7; bit 6 selects TWL over NTR
     uint8_t mcuPowerRequest = 0; // First system power request; retained until core replacement.
 
     uint8_t i2cBusData[3] = {};

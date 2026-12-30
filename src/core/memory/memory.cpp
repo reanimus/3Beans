@@ -71,6 +71,42 @@ void Memory::reset() {
     updateMap(true, 0x0, 0xFFFFFFFF);
 }
 
+void Memory::saveState(RebootState &state, bool keepFcram) const {
+    // Internal RAM keeps its contents while the SoC is held in reset
+    state.arm9Ram.assign(arm9Ram, arm9Ram + sizeof(arm9Ram));
+    state.vram.assign(vram, vram + sizeof(vram));
+    state.dspWram.assign(dspWram, dspWram + sizeof(dspWram));
+    state.axiWram.assign(axiWram, axiWram + sizeof(axiWram));
+    if (vramExt) state.vramExt.assign(vramExt, vramExt + 0x400000);
+    if (keepFcram) {
+        state.fcram.assign(fcram, fcram + sizeof(fcram));
+        if (fcramExt) state.fcramExt.assign(fcramExt, fcramExt + 0x8000000);
+    }
+    state.bootenv = cfg9Bootenv;
+}
+
+void Memory::restoreState(const RebootState &state) {
+    // Copy retained RAM into a newly-constructed core of the same model
+    std::copy(state.arm9Ram.begin(), state.arm9Ram.end(), arm9Ram);
+    std::copy(state.vram.begin(), state.vram.end(), vram);
+    std::copy(state.dspWram.begin(), state.dspWram.end(), dspWram);
+    std::copy(state.axiWram.begin(), state.axiWram.end(), axiWram);
+    std::copy(state.fcram.begin(), state.fcram.end(), fcram);
+    if (vramExt) std::copy(state.vramExt.begin(), state.vramExt.end(), vramExt);
+    if (fcramExt) std::copy(state.fcramExt.begin(), state.fcramExt.end(), fcramExt);
+    cfg9Bootenv = state.bootenv;
+}
+
+void Memory::resetFcram() {
+    // Clear FCRAM once GPU work is done, and drop textures cached from it
+    core.gpu.syncRender();
+    memset(fcram, 0, sizeof(fcram));
+    invalidateRange(0x20000000, 0, sizeof(fcram));
+    if (!fcramExt) return;
+    memset(fcramExt, 0, 0x8000000);
+    invalidateRange(0x28000000, 0, 0x8000000);
+}
+
 void Memory::loadOtp(const uint32_t *data) {
     // Load encrypted OTP data from a file
     memcpy(otpEncrypted, data, sizeof(otpEncrypted));

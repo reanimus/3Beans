@@ -159,6 +159,53 @@ void Input::clearScriptInput() {
     setScriptStick(0, 0, false); setScriptHome(false); setScriptPower(false);
 }
 
+HostInputState Input::saveHost() const {
+    // Collect the input currently held by the user or a script
+    HostInputState state;
+    state.homeState = homeState;
+    state.hidPad = hidPad;
+    state.scriptKeys = scriptKeys;
+    state.hostHome = hostHome;
+    state.scriptHome = scriptHome;
+    state.scriptPower = scriptPower;
+    state.scriptTouch = scriptTouch;
+    state.scriptStick = scriptStick;
+    state.hostTouch = hostTouch;
+    state.touchActive = touchActive;
+    state.hostTouchX = hostTouchX;
+    state.hostTouchY = hostTouchY;
+    state.hostStickX = hostStickX;
+    state.hostStickY = hostStickY;
+    state.stickLX = stickLX;
+    state.stickLY = stickLY;
+    state.touchX = touchX;
+    state.touchY = touchY;
+    return state;
+}
+
+void Input::restoreHost(const HostInputState &state) {
+    // Resume held input without replaying presses; a POWER button that stays
+    // down across a reboot raises no new MCU events until it is released
+    homeState = state.homeState;
+    hidPad = state.hidPad;
+    scriptKeys = state.scriptKeys;
+    hostHome = state.hostHome;
+    scriptHome = state.scriptHome;
+    scriptPower = state.scriptPower;
+    scriptTouch = state.scriptTouch;
+    scriptStick = state.scriptStick;
+    hostTouch = state.hostTouch;
+    touchActive = state.touchActive;
+    hostTouchX = state.hostTouchX;
+    hostTouchY = state.hostTouchY;
+    hostStickX = state.hostStickX;
+    hostStickY = state.hostStickY;
+    stickLX = state.stickLX;
+    stickLY = state.stickLY;
+    touchX = state.touchX;
+    touchY = state.touchY;
+}
+
 void Input::updateHome() {
     // Trigger MCU interrupts for home button presses and releases
     for (int i = 0; i < 2; i++) {

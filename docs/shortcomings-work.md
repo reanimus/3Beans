@@ -418,7 +418,8 @@ Resume rejects the terminal state; explicit reset or stop/start clears it.
 Simultaneous power-off/reboot bits use a documented reporting convention while
 retaining the raw bits, not a claim about hardware priority. Physical reset
 latencies, reboot retention, FCRAM-only reset and sleep notification remain
-unmodelled. Added the requested inventory of supported MCU registers.
+unmodelled. (Superseded: reboots now continue into a new boot with the retention
+rules in docs/scripting.md, and bits 3/4 are handled.) Added the requested inventory of supported MCU registers.
 
 Validation: full macOS nix build succeeded with session and CLI scripting suites
 (/tmp/3beans-mcu-power-build.log). Guest STRB tests on ARM9/ARM11 exercise normal

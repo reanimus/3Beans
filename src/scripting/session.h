@@ -22,6 +22,7 @@ class ScriptHostError : public std::runtime_error {
 struct lua_State;
 struct lua_Debug;
 class Core;
+struct RebootState;
 
 // All Lua and execution calls belong to one host thread. Other threads may cancel
 // or read core snapshots under mutex; they never enter Lua.
@@ -87,6 +88,9 @@ class ScriptSession {
     int errorCode = 1;
     bool powerNotified = false;
     std::string handlePowerRequest();
+    std::string bootedCart;
+    void replaceCore(const BootConfig& config, const RebootState* retained = nullptr);
+    void rebootGuest();
     unsigned callbackDepth = 0;
     int nextId = 1, stepCpu = -1;
     bool stepDone = false;
