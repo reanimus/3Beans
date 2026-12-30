@@ -7331,7 +7331,8 @@ static void testCp14PermissionsAndLines(ScriptSession& session) {
             CpuId id = CpuId(i); auto &cpu = core.arms[id];
             if (i >= 2) irq.writeCfg11MpBootcnt(i, 1);
             cpu.unhalt(0xFF); cp.writeReg(id, 1, 0, 0, BIT(1) | BIT(22));
-            auto step = [&](uint32_t word, bool user, uint32_t value = 0, uint32_t base = data) {
+            // GCC rejects local variables as default arguments, so repeat the value of data.
+            auto step = [&](uint32_t word, bool user, uint32_t value = 0, uint32_t base = 0x20060000) {
                 cpu.debugWriteRegister("cpsr", user ? 0xD0 : 0xDF);
                 cpu.debugWriteRegister("r0", value); cpu.debugWriteRegister("r1", base);
                 cpu.debugWriteRegister("r2", 0xDEADBEEF);
