@@ -210,12 +210,10 @@ void Ndma::writeCnt(int i, uint32_t mask, uint32_t value) {
     wordCounts[i] = ndmaWcnt[i];
     uint8_t mode = (ndmaCnt[i] >> 24) & 0x1F;
     if (mode >= 0x10) setDrq(mode);
-    else if (mode >= 4 && requestActive(i)) {
-        // A FIFO request may already be asserted when software enables DMA.
-        bool scheduled = runMask;
-        runMask |= BIT(i);
-        if (!scheduled) core.schedule(NDMA_UPDATE, 1);
-    }
+
+    // Other modes wait for the next startup event, even if a request is already
+    // active. Process9 relies on this: it enables SDMMC DMA for later blocks while
+    // the first is still in the FIFO, and AES DMA before starting (and flushing) AES.
 
     // Log started channel information and catch unimplemented modes
     if (mode == 0xF) {

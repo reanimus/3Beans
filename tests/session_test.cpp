@@ -9423,8 +9423,9 @@ static void testNdmaRequests(ScriptSession& session) {
         dma.clearDrq(second); // Withdraw readiness after queuing, before execution.
         dma.update(); waiting(ch);
         dma.setDrq(second); dma.update(); completed(ch);
-        // Both requests predate enabling: no additional request edge is required.
-        prepare(ch); enable(ch, sub); dma.update(); completed(ch);
+        // Requests that predate enabling don't start the channel; the next event does.
+        prepare(ch); enable(ch, sub); dma.update(); waiting(ch);
+        dma.setDrq(first); dma.update(); completed(ch);
     }
     // Undocumented sub-modes cannot bypass pair gating through startup ID15.
     for (unsigned sub = 18; sub < 32; ++sub) {
@@ -9438,7 +9439,8 @@ static void testNdmaRequests(ScriptSession& session) {
         clearRequests(); prepare(0);
         dma.setDrq(type);
         dma.writeCnt(0, UINT32_MAX, BIT(31) | BIT(30) | (type << 24));
-        dma.clearDrq(type); dma.update(); waiting(0);
+        dma.update(); waiting(0); // Process9 enables channels while requests are active.
+        dma.setDrq(type); dma.clearDrq(type); dma.update(); waiting(0);
         dma.setDrq(type); dma.update(); completed(0);
     }
     session.start(true);
@@ -13568,6 +13570,7 @@ static void testSdCardState(ScriptSession& session) {
         dma.writeTcnt(0, UINT32_MAX, 1); dma.writeWcnt(0, UINT32_MAX, 1);
         size_t events = core.events.size();
         dma.writeCnt(0, UINT32_MAX, BIT(31) | BIT(30) | ((6 + controller) << 24));
+        dma.setDrq(6 + controller); // Startup event for the now-enabled channel.
         check(core.events.size() == events + 1, "SD FIFO request did not queue NDMA before removal");
         core.sdMmcs[0].setCardState(false, false); core.runFrame();
         check((dma.readCnt(0) & BIT(31)) && !(core.interrupts.readIrqIf() & 1) &&

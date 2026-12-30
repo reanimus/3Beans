@@ -991,7 +991,8 @@ All 18 documented device-to-device startup sub-modes now pair the appropriate
 producer and consumer request lines. Previously only SDMMC-to-AES, AES-to-SDMMC
 and AES-to-SHA worked. Unknown sub-modes do not start, including when an invalid
 raw request for startup ID15 is asserted. Ordinary peripheral modes and paired
-modes recognize requests that predate channel enable. A queued block rechecks
+modes recognize requests that predate channel enable. (Superseded: this kept
+NATIVE_FIRM from booting, so channels now wait for an event after enable.) A queued block rechecks
 peripheral readiness before executing, so withdrawing a request before service
 prevents an invalid FIFO transfer; reasserting readiness schedules it again.
 Timer events remain distinct from these peripheral level checks.

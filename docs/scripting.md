@@ -952,8 +952,9 @@ Requests raised by MMIO accesses during an NDMA transfer remain queued for a
 subsequent update instead of being lost at the end of the current batch.
 All 18 documented device-to-device startup modes require both their producer
 and consumer requests. Unrelated requests cannot start them. Peripheral modes
-also recognize requests already asserted when a channel is enabled and recheck
-readiness before a queued block runs. A withdrawn request delays that block
+wait for a startup event after the channel is enabled, even if a request is already
+asserted: Process9 enables SDMMC and AES channels in that state and hangs if they
+start early. Readiness is rechecked before a queued block runs. A withdrawn request delays that block
 until readiness is asserted again. These checks cover request routing; they do
 not add missing cartridge devices or implement the full FIFO/bus handshake.
 ARM9 timer overflows generate NDMA startup events for modes 0–3, including
