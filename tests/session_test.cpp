@@ -13802,6 +13802,17 @@ static void testSdRegisterReadEnd(ScriptSession& session) {
         check(!(sd.readIrqStatus() & BIT(2)), "Late SD register drain ended the read twice");
     }
 }
+static void testDspAddressStepping(ScriptSession& session) {
+    // Address registers are stepped inline for the common modes, which has to
+    // agree with the full logic for every step and modulo configuration.
+    const int backend = Settings::dspBackend;
+    Settings::dspBackend = 0;
+    session.start(true);
+    check(static_cast<DspLle*>(session.core->dsp)->teak.debugCheckStepReg(),
+          "Inlined DSP address register stepping differs from the full version");
+    Settings::dspBackend = backend;
+    session.start(true);
+}
 static void testDspResetHold(ScriptSession& session) {
     // PCFG.0 holds the DSP in reset while its code is loaded; it starts from zero
     // when released. Running early executes whatever was there before.
@@ -14001,6 +14012,7 @@ static const struct {
     {"testColdSdRead", testColdSdRead},
     {"testSdRegisterReadEnd", testSdRegisterReadEnd},
     {"testDspResetHold", testDspResetHold},
+    {"testDspAddressStepping", testDspAddressStepping},
     {"testSchedulerCallbackCancellation", testSchedulerCallbackCancellation},
     {"testGpioRegisters", testGpioRegisters},
     {"testMcuGpio", testMcuGpio},

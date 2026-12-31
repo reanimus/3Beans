@@ -41,19 +41,10 @@ void DspLle::setAudClock(DspClock clock) {
     audScheduled = true;
 }
 
-uint32_t DspLle::getMiuAddr(uint16_t address) {
-    // Convert a DSP word address to an ARM byte address using MIU data pages
-    uint16_t page = miuPageZ;
-    if (miuMisc & BIT(6)) { // PGM
-        if (address < miuBoundX)
-            page = miuPageX;
-        else if (address < miuBoundY)
-            page = miuPageY;
-    }
-    return 0x1FF40000 + ((page << 17) & 0x20000) + (address << 1);
-}
+DspLle::DspLle(Core &core): core(core), teak(core, *this),
+    memMap(core.memory.memMap11), diagnostics(&core.cp15.cacheDiagnostics) {}
 
-uint16_t DspLle::readData(uint16_t address) {
+uint16_t DspLle::readDataFull(uint16_t address) {
     // Read a value from DSP data memory if not within the I/O area
     if (address < miuIoBase || address >= miuIoBase + 0x800)
         return core.deviceRead<uint16_t>("DSP-DATA", ARM11, getMiuAddr(address));
@@ -162,7 +153,7 @@ uint16_t DspLle::readData(uint16_t address) {
     }
 }
 
-void DspLle::writeData(uint16_t address, uint16_t value) {
+void DspLle::writeDataFull(uint16_t address, uint16_t value) {
     // Write a value to DSP data memory if not within the I/O area
     if (address < miuIoBase || address >= miuIoBase + 0x800)
         return core.deviceWrite<uint16_t>("DSP-DATA", ARM11, getMiuAddr(address), value);

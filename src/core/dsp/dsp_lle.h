@@ -23,6 +23,7 @@
 
 #include "dsp.h"
 #include "teak_interp.h"
+#include "../memory/memory.h"
 
 class Core;
 
@@ -30,12 +31,38 @@ class DspLle: public Dsp {
 public:
     TeakInterp teak;
 
-    DspLle(Core &core): core(core), teak(core, *this) {}
+    DspLle(Core &core);
     void resetCycles();
     void setAudClock(DspClock clock);
 
-    uint16_t readData(uint16_t address);
-    void writeData(uint16_t address, uint16_t value);
+    FORCE_INLINE uint16_t readData(uint16_t address) {
+        // Read directly from data memory that is mapped, unless device accesses are being diagnosed
+        if (address < miuIoBase || address >= miuIoBase + 0x800) {
+            uint32_t physical = getMiuAddr(address);
+            const uint8_t *data = memMap[physical >> 12].read;
+            if (data && !*diagnostics) {
+                data += (physical & 0xFFF);
+                return data[0] | (data[1] << 8);
+            }
+        }
+        return readDataFull(address);
+    }
+
+    FORCE_INLINE void writeData(uint16_t address, uint16_t value) {
+        // Write directly to data memory that is mapped, as for reads, and signal the change
+        if (address < miuIoBase || address >= miuIoBase + 0x800) {
+            uint32_t physical = getMiuAddr(address);
+            MemMap &map = memMap[physical >> 12];
+            if (map.write && !*diagnostics) {
+                map.tag++;
+                uint8_t *data = map.write + (physical & 0xFFF);
+                data[0] = value;
+                data[1] = value >> 8;
+                return;
+            }
+        }
+        writeDataFull(address, value);
+    }
 
     void underflowTmr(int i);
     void unsignalTmr(int i);
@@ -111,7 +138,23 @@ private:
     uint16_t audOutStatus = 0;
     uint16_t audOutFlush = 0;
 
-    uint32_t getMiuAddr(uint16_t address);
+    MemMap *memMap;
+    const bool *diagnostics;
+
+    FORCE_INLINE uint32_t getMiuAddr(uint16_t address) {
+        // Convert a DSP word address to an ARM byte address using MIU data pages
+        uint16_t page = miuPageZ;
+        if (miuMisc & BIT(6)) { // PGM
+            if (address < miuBoundX)
+                page = miuPageX;
+            else if (address < miuBoundY)
+                page = miuPageY;
+        }
+        return 0x1FF40000 + ((page << 17) & 0x20000) + (address << 1);
+    }
+
+    uint16_t readDataFull(uint16_t address);
+    void writeDataFull(uint16_t address, uint16_t value);
     void scheduleTmr(int i);
     void flushAudOut();
 

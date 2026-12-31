@@ -301,23 +301,48 @@ uint16_t TeakInterp::revBits(uint16_t value) {
     return (r[value & 0xF] << 12) | (r[(value >> 4) & 0xF] << 8) | (r[(value >> 8) & 0xF] << 4) | r[value >> 12];
 }
 
-uint16_t TeakInterp::offsReg(uint8_t reg, int8_t offs) {
-    // Apply an offset to an address register without modulo, bit-reversed if enabled
-    bool md = (regMod[2] & BIT(reg));
-    bool br = (regMod[2] & BIT(reg + 8));
-    if (!md || br || dmod)
-        return ((br && !md) ? revBits(regR[reg]) : regR[reg]) + offs;
-
-    // Apply an offset to an address register with modulo, wrapping at bounds
-    int i = (reg >> 2);
-    if (offs > 0 && (regR[reg] & modMasks[i]) == (regCfg[i] >> 7))
-        return (regR[reg] & ~modMasks[i]) | 0;
-    else if (offs < 0 && (regR[reg] & modMasks[i]) == 0)
-        return (regR[reg] & ~modMasks[i]) | (regCfg[i] >> 7);
-    return regR[reg] + offs;
+bool TeakInterp::debugCheckStepReg() {
+    // Compare the inlined stepping of address registers with the full version over
+    // pseudo-random states, for tests. The registers involved are restored afterwards.
+    uint16_t savedR[8], savedMod[2] = { regMod[1], regMod[2] }, savedCfg[2] = { regCfg[0], regCfg[1] };
+    uint16_t savedStep[2] = { regStep0[0], regStep0[1] };
+    bool savedDmod = dmod, same = true;
+    memcpy(savedR, regR, sizeof(regR));
+    uint32_t seed = 1;
+    auto next = [&]() { return (seed = seed * 1664525 + 1013904223) >> 8; };
+    for (int count = 0; count < 2000000 && same; count++) {
+        // Favor the modulo modes and values at their bounds, where the logic has the most cases
+        regMod[1] = (next() & 0xF) ? (next() & 0x1FFF) : next();
+        regMod[2] = (next() & 0x3) ? (next() & 0xFF) : next();
+        dmod = !(next() & 0xF);
+        uint8_t reg = next() & 0x7;
+        int i = (reg >> 2);
+        uint32_t size = next();
+        writeCfg<0>(i ? next() : (next() & 0x7F) | ((next() & (0x1FF >> (size % 9))) << 7));
+        writeCfg<1>(i ? (next() & 0x7F) | ((next() & (0x1FF >> (size % 9))) << 7) : next());
+        regStep0[i] = next();
+        uint16_t mod = (regCfg[i] >> 7), value = next();
+        switch (next() & 0x3) {
+            case 0: value = (value & ~modMasks[i]) | mod; break;
+            case 1: value &= ~modMasks[i]; break;
+            case 2: value = (value & ~modMasks[i]) | ((mod + (next() % 5) - 2) & modMasks[i]); break;
+        }
+        for (int step = STEP_NONE; step <= STEP_DEC2_ALT && same; step++) {
+            regR[reg] = value;
+            uint16_t address = stepRegFull(reg, StepType(step)), result = regR[reg];
+            regR[reg] = value;
+            same = (stepReg(reg, StepType(step)) == address && regR[reg] == result);
+        }
+    }
+    memcpy(regR, savedR, sizeof(regR));
+    regMod[1] = savedMod[0], regMod[2] = savedMod[1];
+    writeCfg<0>(savedCfg[0]), writeCfg<1>(savedCfg[1]);
+    regStep0[0] = savedStep[0], regStep0[1] = savedStep[1];
+    dmod = savedDmod;
+    return same;
 }
 
-uint16_t TeakInterp::stepReg(uint8_t reg, StepType step) {
+uint16_t TeakInterp::stepRegFull(uint8_t reg, StepType step) {
     // Get the current address to return, bit-reversed if enabled
     bool md = (regMod[2] & BIT(reg));
     bool br = (regMod[2] & BIT(reg + 8));

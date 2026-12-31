@@ -58,6 +58,7 @@ public:
     int runOpcode();
     void setPendingIrqs(uint8_t mask);
     void interrupt(int i);
+    bool debugCheckStepReg();
 
 private:
     Core &core;
@@ -168,8 +169,59 @@ private:
     static uint16_t calcZmne(int64_t res);
     static uint16_t revBits(uint16_t value);
 
-    uint16_t offsReg(uint8_t reg, int8_t offs);
-    uint16_t stepReg(uint8_t reg, StepType step);
+    FORCE_INLINE uint16_t offsReg(uint8_t reg, int8_t offs) {
+        // Apply an offset to an address register without modulo, bit-reversed if enabled
+        bool md = (regMod[2] & BIT(reg));
+        bool br = (regMod[2] & BIT(reg + 8));
+        if (!md || br || dmod)
+            return ((br && !md) ? revBits(regR[reg]) : regR[reg]) + offs;
+
+        // Apply an offset to an address register with modulo, wrapping at bounds
+        int i = (reg >> 2);
+        if (offs > 0 && (regR[reg] & modMasks[i]) == (regCfg[i] >> 7))
+            return (regR[reg] & ~modMasks[i]) | 0;
+        else if (offs < 0 && (regR[reg] & modMasks[i]) == 0)
+            return (regR[reg] & ~modMasks[i]) | (regCfg[i] >> 7);
+        return regR[reg] + offs;
+    }
+
+    FORCE_INLINE uint16_t stepReg(uint8_t reg, StepType step) {
+        // Handle fixed steps here, plain or with the newer modulo logic, and leave the rest to the full version
+        bool md = (regMod[2] & BIT(reg));
+        int i = (reg >> 2);
+        if (step == STEP_STEP || step >= STEP_INC2_ALT || (regMod[2] & BIT(reg + 8)) ||
+            ((reg & 0x3) == 3 && (regMod[1] & BIT(14 + i))) || (md && (dmod || (regMod[1] & BIT(13)))))
+            return stepRegFull(reg, step);
+
+        // Apply the step to the address register without modulo
+        static const int8_t values[] = { 0, 1, -1, 0, 2, -2 };
+        uint16_t address = regR[reg];
+        int32_t value = values[step];
+        if (!md) {
+            regR[reg] += value;
+            return address;
+        }
+
+        // Check the modulo value, and split double steps into two parts
+        uint16_t mod = (regCfg[i] >> 7);
+        if (!mod || !value) return address;
+        int count = 1;
+        if (step >= STEP_INC2)
+            value >>= 1, count++;
+
+        // Use updated logic to wrap the result after stepping
+        while (count--) {
+            uint16_t mask = modMasks[i], base;
+            if (value < 0)
+                base = ((regR[reg] & mask) ? regR[reg] : (mod + 1)) + value;
+            else
+                base = (((regR[reg] + value) ^ (mod + 1)) & mask) ? (regR[reg] + value) : 0;
+            regR[reg] = (regR[reg] & ~mask) | (base & mask);
+        }
+        return address;
+    }
+
+    uint16_t stepRegFull(uint8_t reg, StepType step);
     uint16_t getRnStepZids(uint8_t rnStep) { return stepReg(rnStep & 0x7, StepType((rnStep >> 3) & 0x3)); }
     uint16_t getRarOffsAr(uint8_t rarOffs) { return offsReg(arRn[(rarOffs >> 2) & 0x3], arCs[rarOffs & 0x3]); }
     uint16_t getRarStepAr(uint8_t rarStep) { return stepReg(arRn[(rarStep >> 2) & 0x3], arPm[rarStep & 0x3]); }
