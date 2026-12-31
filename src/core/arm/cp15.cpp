@@ -291,7 +291,7 @@ bool Cp15::cacheMaintenance(CpuId id, unsigned cm, unsigned cp, uint32_t value) 
         if (id != ARM9 && mmuEnables[id]) {
             try {
                 auto &map = mmuMaps[id][address >> 12];
-                if (map.tag != mmuTags[id] || ((map.attributes & BIT(7)) && map.asid != uint8_t(contextIdRegs[id])))
+                if (!mapValid(id, map))
                     updateEntry(id, address);
                 physical = map.addr | (address & 0xFFF);
             } catch (const ArmMemoryFault&) { return true; }
@@ -345,7 +345,7 @@ uint8_t *Cp15::getReadPtr(CpuId id, uint32_t address, bool instruction, unsigned
     }
     else if (mmuEnables[id]) {
         MmuMap &map = mmuMaps[id][address >> 12];
-        if (map.tag != mmuTags[id] || ((map.attributes & BIT(7)) && map.asid != uint8_t(contextIdRegs[id])))
+        if (!mapValid(id, map))
             updateEntry(id, address);
         checkAccess(id, address, map, false, instruction, (core.arms[id].cpsr & 31) == 0x10);
         physical = map.addr | (address & 0xFFF);
@@ -501,7 +501,7 @@ void Cp15::prefetchData(CpuId id, uint32_t address) {
     address = modifiedAddress(id,address);
     try {
         auto& map = mmuMaps[id][address >> 12];
-        if (map.tag != mmuTags[id] || ((map.attributes & BIT(7)) && map.asid != uint8_t(contextIdRegs[id])))
+        if (!mapValid(id, map))
             updateEntry(id,address);
         checkAccess(id,address,map,false,false,(core.arms[id].cpsr&31) == 0x10);
         if (cachePolicy(id,address,&map) < 2) return;
@@ -521,17 +521,17 @@ void Cp15::mmuInvalidate(CpuId id) {
 
 void Cp15::invalidateAsid(CpuId id, uint8_t asid) {
     for (auto& locked : lockedTranslations[id])
-        if ((locked.mapping.attributes & BIT(7)) && locked.mapping.asid == asid) locked.mapping.tag = 0;
-    // Global entries match every ASID and are explicitly spared by TLBIASID.
-    for (auto& map : mmuMaps[id])
-        if (map.tag == mmuTags[id] && (map.attributes & BIT(7)) && map.asid == asid) map.tag = 0;
+        if ((locked.mapping.attributes & BIT(7)) && uint8_t(locked.mapping.asidTag) == asid) locked.mapping.tag = 0;
+    // Start a new generation of the ASID so its entries no longer match, sparing global ones.
+    // Entries hold 24 bits of it, so drop everything on overflow to avoid false positives.
+    if (!(++asidGenerations[id][asid] & 0xFFFFFF)) mmuInvalidate(id);
     core.arms[id].invalidatePc();
 }
 
 void Cp15::invalidateMva(CpuId id, uint32_t value, bool allAsids) {
     for (auto& locked : lockedTranslations[id])
         if (locked.mapping.tag && (value & locked.mask) == locked.virtualBase &&
-            (allAsids || !(locked.mapping.attributes & BIT(7)) || locked.mapping.asid == uint8_t(value)))
+            (allAsids || !(locked.mapping.attributes & BIT(7)) || uint8_t(locked.mapping.asidTag) == uint8_t(value)))
             locked.mapping.tag = 0;
     // A cached descriptor can cover up to a 16 MiB supersection. Invalidate
     // every cached 4 KiB fragment of the matching architectural translation.
@@ -543,7 +543,7 @@ void Cp15::invalidateMva(CpuId id, uint32_t value, bool allAsids) {
             ((map.attributes & BIT(5)) ? 0xFFFF0000 : 0xFFFFF000) :
             ((map.descriptor & BIT(18)) ? 0xFF000000 : 0xFFF00000);
         if (((i << 12) & mask) != (value & mask)) continue;
-        if (allAsids || !(map.attributes & BIT(7)) || map.asid == uint8_t(value)) map.tag = 0;
+        if (allAsids || !(map.attributes & BIT(7)) || uint8_t(map.asidTag) == uint8_t(value)) map.tag = 0;
     }
     core.arms[id].invalidatePc();
 }
@@ -555,7 +555,7 @@ void Cp15::updateEntry(CpuId id, uint32_t address) {
     bool hit = false;
     for (const auto& locked : lockedTranslations[id]) {
         if (!locked.mapping.tag || (address & locked.mask) != locked.virtualBase ||
-            ((locked.mapping.attributes & BIT(7)) && locked.mapping.asid != uint8_t(contextIdRegs[id]))) continue;
+            ((locked.mapping.attributes & BIT(7)) && uint8_t(locked.mapping.asidTag) != uint8_t(contextIdRegs[id]))) continue;
         map = locked.mapping;
         address = locked.physicalBase | (address & ~locked.mask);
         hit = true;
@@ -563,7 +563,7 @@ void Cp15::updateEntry(CpuId id, uint32_t address) {
     }
     if (!hit) {
         address = mmuTranslate(id, address, &map);
-        map.asid = uint8_t(contextIdRegs[id]);
+        map.asidTag = currentAsidTag(id);
         if (lockdownRegs[id] & 1) {
             auto& locked = lockedTranslations[id][(lockdownRegs[id] >> 26) & 7];
             // Retire fragments of the replaced victim only. Invalidating every
@@ -588,7 +588,7 @@ void Cp15::updateEntry(CpuId id, uint32_t address) {
     map.memTag = &core.memory.memMap11[address >> 12].tag;
     map.addr = (address & ~0xFFF);
     map.tag = mmuTags[id];
-    map.asid = uint8_t(contextIdRegs[id]);
+    map.asidTag = currentAsidTag(id);
 }
 
 void Cp15::updateMap9(uint32_t start, uint32_t end) {
@@ -678,7 +678,7 @@ template <typename T> T Cp15::readImpl(CpuId id, uint32_t address, bool forceUse
     else if (mmuEnables[id]) {
         // Read from ARM11 virtual memory, updating the cache if necessary
         MmuMap &map = mmuMaps[id][address >> 12];
-        if (map.tag != mmuTags[id] || ((map.attributes & BIT(7)) && map.asid != uint8_t(contextIdRegs[id])))
+        if (!mapValid(id, map))
             updateEntry(id, address);
         checkAccess(id, address, map, false, instruction, forceUser || (core.arms[id].cpsr & 31) == 0x10);
         physicalAddress = map.addr | (address & 0xFFF);
@@ -752,7 +752,7 @@ template <typename T> void Cp15::writeImpl(CpuId id, uint32_t address, T value, 
     else if (mmuEnables[id]) {
         // Write to ARM11 virtual memory, updating the cache if necessary
         MmuMap &map = mmuMaps[id][address >> 12];
-        if (map.tag != mmuTags[id] || ((map.attributes & BIT(7)) && map.asid != uint8_t(contextIdRegs[id])))
+        if (!mapValid(id, map))
             updateEntry(id, address);
         checkAccess(id, address, map, true, false, forceUser || (core.arms[id].cpsr & 31) == 0x10);
         physicalAddress = map.addr | (address & 0xFFF);
@@ -1054,7 +1054,7 @@ uint32_t Cp15::exclusiveAddress(CpuId id, uint32_t address, bool write, Exclusiv
     address = modifiedAddress(id, address);
     try {
         MmuMap &map = mmuMaps[id][address >> 12];
-        if (map.tag != mmuTags[id] || ((map.attributes & BIT(7)) && map.asid != uint8_t(contextIdRegs[id])))
+        if (!mapValid(id, map))
             updateEntry(id, address);
         checkAccess(id, address, map, write, false, (core.arms[id].cpsr & 31) == 0x10);
         if (policy) {
@@ -1087,7 +1087,7 @@ void Cp15::checkDataAlignment(CpuId id, uint32_t address, unsigned size, bool wr
     uint32_t attributes;
     if (mmuEnables[id]) {
         MmuMap &map = mmuMaps[id][modified >> 12];
-        if (map.tag != mmuTags[id] || ((map.attributes & BIT(7)) && map.asid != uint8_t(contextIdRegs[id])))
+        if (!mapValid(id, map))
             updateEntry(id, modified);
         attributes = memoryAttributes(id, map);
     } else attributes = defaultMemoryAttributes(id);
@@ -1195,8 +1195,7 @@ void Cp15::writeAddrTrans(CpuId id, uint32_t value, uint8_t access) {
         uint32_t physical;
         if (mmuEnables[id]) {
             MmuMap &cached = mmuMaps[id][value >> 12];
-            if (cached.tag != mmuTags[id] || ((cached.attributes & BIT(7)) &&
-                cached.asid != uint8_t(contextIdRegs[id]))) updateEntry(id, value);
+            if (!mapValid(id, cached)) updateEntry(id, value);
             mapping = cached;
             physical = cached.addr | (value & 0xFFF);
         } else physical = mmuTranslate(id, value, &mapping);

@@ -40,7 +40,7 @@ struct MmuMap {
     uint32_t *memTag;
     uint32_t addr, tag;
     uint32_t descriptor, attributes;
-    uint8_t asid;
+    uint32_t asidTag; // Generation of the ASID above its low 8 bits
 };
 
 struct TcmMap {
@@ -139,6 +139,7 @@ private:
     TcmMap tcmMap[0x100000] = {};
 
     uint32_t mmuTags[MAX_CPUS - 1] = { 1, 1, 1, 1 };
+    uint32_t asidGenerations[MAX_CPUS - 1][0x100] = {};
     bool mmuEnables[MAX_CPUS - 1] = {};
     uint8_t itcm[0x8000] = {};
     uint8_t dtcm[0x4000] = {};
@@ -179,6 +180,14 @@ private:
     uint32_t modifiedAddress(CpuId id, uint32_t address) const;
     uint32_t mmuTranslate(CpuId id, uint32_t address, MmuMap *mapping = nullptr);
     void checkAccess(CpuId id, uint32_t address, const MmuMap &map, bool write, bool instruction, bool user);
+    uint32_t currentAsidTag(CpuId id) const {
+        uint8_t asid = contextIdRegs[id];
+        return (asidGenerations[id][asid] << 8) | asid;
+    }
+    bool mapValid(CpuId id, const MmuMap &map) const {
+        // Global entries match every ASID
+        return map.tag == mmuTags[id] && (!(map.attributes & BIT(7)) || map.asidTag == currentAsidTag(id));
+    }
     void updateEntry(CpuId id, uint32_t address);
     void invalidateAsid(CpuId id, uint8_t asid);
     void invalidateMva(CpuId id, uint32_t value, bool allAsids);

@@ -6519,6 +6519,17 @@ static void testMmuAsids(ScriptSession& session) {
             cp.write<uint32_t>(id, va, 0x33333333);
             check(core.memory.read<uint32_t>(id, newPa) == 0x33333333, "ASID write mapped wrong backing");
         }
+        if (id == ARM11A) {
+            // A stale entry must stay invalid after any number of invalidations.
+            core.memory.write<uint32_t>(id, table + 0x500 * 4, oldPa | 0xC02 | BIT(17));
+            core.memory.write<uint32_t>(id, oldPa, 0x11111111);
+            cp.writeReg(id, 8, 7, 0, 0);
+            cp.writeReg(id, 13, 0, 1, 4);
+            check(cp.read<uint32_t>(id, va) == 0x11111111, "Mapping before repeated TLBIASID incorrect");
+            core.memory.write<uint32_t>(id, table + 0x500 * 4, newPa | 0xC02 | BIT(17));
+            for (unsigned count = 0; count < 1U << 24; ++count) cp.writeReg(id, 8, 7, 2, 4);
+            check(cp.read<uint32_t>(id, va) == 0x33333333, "Repeated TLBIASID revived a stale entry");
+        }
         cp.writeReg(id, 1, 0, 0, 0);
     }
     session.systemType = originalSystem; session.start(true);
