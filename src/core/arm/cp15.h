@@ -39,8 +39,12 @@ struct MmuMap {
     uint8_t *read, *write;
     uint32_t *memTag;
     uint32_t addr, tag;
-    uint32_t descriptor, attributes;
+    uint32_t descriptor;
+    uint16_t attributes;
+    uint8_t fast; // FastAccess kinds that need no checks, if fastTag is current
+    uint8_t policy; // Data cache policy of the page, resolved along with them
     uint32_t asidTag; // Generation of the ASID above its low 8 bits
+    uint32_t fastTag;
 };
 
 struct TcmMap {
@@ -71,6 +75,8 @@ public:
     uint8_t *getReadPtr(CpuId id, uint32_t address, bool instruction = true, unsigned width = 1);
 
     void mmuInvalidate(CpuId id);
+    void invalidateFast(CpuId id);
+    void invalidateFast() { for (int i = 0; i < MAX_CPUS - 1; ++i) invalidateFast(CpuId(i)); }
     void recordFault(CpuId id, uint32_t address, uint32_t status, bool instruction, bool write = false);
     uint32_t exclusiveAddress(CpuId id, uint32_t address, bool write, ExclusivePolicy *policy = nullptr);
     void checkDoubleAlignment(CpuId id, uint32_t address, bool write);
@@ -114,7 +120,11 @@ private:
     uint32_t dataTags[4][128][4] = {};
     uint8_t dataLines[4][128][4][32] = {};
     uint8_t dataVictim[4][128] = {};
+    uint8_t snoopPeers[4] = {}; // Other cores taking part in coherency
+    void updateSnoopPeers();
     uint8_t *dataCacheAccess(CpuId id, uint32_t physical, uint8_t *memory, bool write, unsigned policy);
+    void snoopDataLine(unsigned peer, unsigned set, uint32_t base, bool write);
+    uint8_t *fillDataLine(CpuId id, uint32_t physical, bool write, unsigned policy);
     void cleanDataLine(unsigned id, unsigned set, unsigned way);
     void maintainDataCache(CpuId id, unsigned cm, unsigned cp, uint32_t physical);
     uint32_t memoryAttributes(CpuId id, const MmuMap &mapping) const;
@@ -138,6 +148,8 @@ private:
 
     uint32_t mmuTags[MAX_CPUS - 1] = { 1, 1, 1, 1 };
     uint32_t asidGenerations[MAX_CPUS - 1][0x100] = {};
+    uint32_t asidTags[MAX_CPUS - 1] = {};
+    uint32_t fastTags[MAX_CPUS - 1] = { 1, 1, 1, 1 };
     bool mmuEnables[MAX_CPUS - 1] = {};
     uint8_t itcm[0x8000] = {};
     uint8_t dtcm[0x4000] = {};
@@ -178,14 +190,27 @@ private:
     uint32_t modifiedAddress(CpuId id, uint32_t address) const;
     uint32_t mmuTranslate(CpuId id, uint32_t address, MmuMap *mapping = nullptr);
     void checkAccess(CpuId id, uint32_t address, const MmuMap &map, bool write, bool instruction, bool user);
-    uint32_t currentAsidTag(CpuId id) const {
+    uint32_t currentAsidTag(CpuId id) const { return asidTags[id]; }
+    void updateAsidTag(CpuId id) {
         uint8_t asid = contextIdRegs[id];
-        return (asidGenerations[id][asid] << 8) | asid;
+        asidTags[id] = (asidGenerations[id][asid] << 8) | asid;
     }
     bool mapValid(CpuId id, const MmuMap &map) const {
         // Global entries match every ASID
         return map.tag == mmuTags[id] && (!(map.attributes & BIT(7)) || map.asidTag == currentAsidTag(id));
     }
+
+    // Accesses that a cached translation allows without any further checks. They are resolved
+    // once per page, and again after a change to anything they depend on besides the entry.
+    enum FastAccess : uint8_t {
+        FAST_READ = BIT(0), FAST_WRITE = BIT(2), FAST_EXEC = BIT(4), // Shifted left by one for user mode
+        FAST_ASID = BIT(7) // The entry only matches its own ASID
+    };
+    bool fastAccess(CpuId id, const MmuMap &map, unsigned kind) const {
+        return map.fastTag == fastTags[id] && (map.fast & kind) &&
+            (!(map.fast & FAST_ASID) || map.asidTag == currentAsidTag(id));
+    }
+    void resolveFast(CpuId id, MmuMap &map, uint32_t address);
     void updateEntry(CpuId id, uint32_t address);
     void invalidateAsid(CpuId id, uint8_t asid);
     void invalidateMva(CpuId id, uint32_t value, bool allAsids);

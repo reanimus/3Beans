@@ -162,6 +162,7 @@ void Interrupts::writeMpScuControl(CpuId id, uint32_t mask, uint32_t value) {
     // the previous permissions for this unspecified all-zero case.
     if (!(next & 0x1E)) next |= mpScuControl & 0x1E;
     mpScuControl = next;
+    core.cp15.invalidateFast(); // Coherency is part of each page's cache policy
 }
 
 uint32_t Interrupts::readMpAck(CpuId id) {

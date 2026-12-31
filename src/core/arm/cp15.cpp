@@ -62,6 +62,7 @@ template void Cp15::write(CpuId, uint32_t, uint32_t, bool);
 
 void Cp15::setCacheDiagnostics(bool enabled) {
     cacheDiagnostics = enabled;
+    invalidateFast();
     cacheLines.clear(); cacheIssues.clear(); cacheOverflow = false;
 }
 
@@ -123,7 +124,40 @@ void Cp15::cleanDataLine(unsigned id, unsigned set, unsigned way) {
     tag &= ~LINE_DIRTY;
 }
 
-uint8_t *Cp15::dataCacheAccess(CpuId id, uint32_t physical, uint8_t *memory, bool write, unsigned policy) {
+void Cp15::updateSnoopPeers() {
+    for (unsigned id = 0; id < 4; ++id) {
+        snoopPeers[id] = 0;
+        for (unsigned peer = 0; peer < 4; ++peer)
+            if (peer != id && smpEnabled(CpuId(peer))) snoopPeers[id] |= BIT(peer);
+    }
+}
+
+void Cp15::snoopDataLine(unsigned peer, unsigned set, uint32_t base, bool write) {
+    for (unsigned way = 0; way < 4; ++way) {
+        uint32_t &tag = dataTags[peer][set][way];
+        if ((tag & ~LINE_DIRTY) != (base | LINE_VALID | LINE_COHERENT)) continue;
+        cleanDataLine(peer, set, way);
+        if (write) tag = 0;
+    }
+}
+
+uint8_t *Cp15::fillDataLine(CpuId id, uint32_t physical, bool write, unsigned policy) {
+    const uint32_t base = physical & ~31U;
+    const unsigned set = (physical >> 5) & 127;
+    unsigned locked = dataCacheLockdown[id] & 15;
+    if (locked == 15) locked = 14; // All locked behaves as way 0 unlocked.
+    auto &victim = dataVictim[id][set];
+    while (locked & BIT(victim)) victim = (victim + 1) & 3;
+    unsigned way = victim;
+    victim = (victim + 1) & 3;
+    cleanDataLine(id, set, way);
+    dataTags[id][set][way] = base | LINE_VALID | (policy == 3 ? LINE_COHERENT : 0) | (write ? LINE_DIRTY : 0);
+    const auto &map = core.memory.memMap11[physical >> 12];
+    memcpy(dataLines[id][set][way], map.read + (base & 0xFFF), 32);
+    return dataLines[id][set][way] + (physical & 31);
+}
+
+FORCE_INLINE uint8_t *Cp15::dataCacheAccess(CpuId id, uint32_t physical, uint8_t *memory, bool write, unsigned policy) {
     // Debugger/host memory inspection keeps its physical-memory view and must
     // not allocate or evict guest lines.
     if (!policy || !core.arms[id].executingInstruction) return memory;
@@ -132,33 +166,22 @@ uint8_t *Cp15::dataCacheAccess(CpuId id, uint32_t physical, uint8_t *memory, boo
     // Only participating ARM11 caches snoop Shared Normal transactions. The
     // ARM9 and devices reach RAM and cannot see a dirty ARM11 line.
     if (policy == 3) {
-        for (unsigned peer = 0; peer < 4; ++peer) {
-            if (peer == unsigned(id) || !smpEnabled(CpuId(peer))) continue;
-            for (unsigned way = 0; way < 4; ++way) {
-                uint32_t &tag = dataTags[peer][set][way];
-                if ((tag & ~LINE_DIRTY) != (base | LINE_VALID | LINE_COHERENT)) continue;
-                cleanDataLine(peer, set, way);
-                if (write) tag = 0;
-            }
+        const uint32_t held = base | LINE_VALID | LINE_COHERENT;
+        for (unsigned peers = snoopPeers[id]; peers; peers &= peers - 1) {
+            const unsigned peer = __builtin_ctz(peers);
+            const uint32_t *tags = dataTags[peer][set];
+            if (((tags[0] & ~LINE_DIRTY) == held) | ((tags[1] & ~LINE_DIRTY) == held) |
+                ((tags[2] & ~LINE_DIRTY) == held) | ((tags[3] & ~LINE_DIRTY) == held))
+                snoopDataLine(peer, set, base, write);
         }
     }
-    auto &tags = dataTags[id][set];
-    unsigned way = 0;
-    while (way < 4 && (tags[way] & ~(LINE_DIRTY | LINE_COHERENT)) != (base | LINE_VALID)) ++way;
-    if (way == 4) {
-        unsigned locked = dataCacheLockdown[id] & 15;
-        if (locked == 15) locked = 14; // All locked behaves as way 0 unlocked.
-        auto &victim = dataVictim[id][set];
-        while (locked & BIT(victim)) victim = (victim + 1) & 3;
-        way = victim;
-        victim = (victim + 1) & 3;
-        cleanDataLine(id, set, way);
-        tags[way] = base | LINE_VALID | (policy == 3 ? LINE_COHERENT : 0);
-        const auto &map = core.memory.memMap11[physical >> 12];
-        memcpy(dataLines[id][set][way], map.read + (base & 0xFFF), 32);
+    uint32_t *tags = dataTags[id][set];
+    for (unsigned way = 0; way < 4; ++way) {
+        if ((tags[way] & ~(LINE_DIRTY | LINE_COHERENT)) != (base | LINE_VALID)) continue;
+        if (write) tags[way] |= LINE_DIRTY;
+        return dataLines[id][set][way] + (physical & 31);
     }
-    if (write) tags[way] |= LINE_DIRTY;
-    return dataLines[id][set][way] + (physical & 31);
+    return fillDataLine(id, physical, write, policy);
 }
 
 void Cp15::maintainDataCache(CpuId id, unsigned cm, unsigned cp, uint32_t physical) {
@@ -334,6 +357,11 @@ uint32_t Cp15::modifiedAddress(CpuId id, uint32_t address) const {
 }
 
 uint8_t *Cp15::getReadPtr(CpuId id, uint32_t address, bool instruction, unsigned width) {
+    if (id != ARM9 && instruction) {
+        // Skip the checks for code in a page that was found not to need them
+        MmuMap &map = mmuMaps[id][address >> 12];
+        if (fastAccess(id, map, FAST_EXEC << ((core.arms[id].cpsr & 31) == 0x10))) return map.read;
+    }
     address = modifiedAddress(id, address);
     uint32_t physical = address, domain = 0;
     uint8_t *data;
@@ -347,6 +375,7 @@ uint8_t *Cp15::getReadPtr(CpuId id, uint32_t address, bool instruction, unsigned
         MmuMap &map = mmuMaps[id][address >> 12];
         if (!mapValid(id, map))
             updateEntry(id, address);
+        if (map.fastTag != fastTags[id]) resolveFast(id, map, address);
         checkAccess(id, address, map, false, instruction, (core.arms[id].cpsr & 31) == 0x10);
         physical = map.addr | (address & 0xFFF);
         domain = (map.attributes & 15) << 4;
@@ -423,8 +452,7 @@ uint32_t Cp15::mmuTranslate(CpuId id, uint32_t address, MmuMap *mapping) {
     throw ArmMemoryFault(address, 5);
 }
 
-void Cp15::checkAccess(CpuId id, uint32_t address, const MmuMap &map, bool write, bool instruction, bool user) {
-    unsigned domain = map.attributes & 15;
+static bool accessAllowed(uint32_t address, const MmuMap &map, bool write, bool instruction, bool user) {
     bool page = map.attributes & BIT(4), large = map.attributes & BIT(5), extended = map.attributes & BIT(6);
     unsigned ap;
     bool xn = false;
@@ -438,9 +466,6 @@ void Cp15::checkAccess(CpuId id, uint32_t address, const MmuMap &map, bool write
         unsigned subpage = (address >> (large ? 14 : 10)) & 3;
         ap = (map.descriptor >> (4 + subpage * 2)) & 3;
     }
-    unsigned mode = (domainRegs[id] >> (domain * 2)) & 3;
-    if (mode == 0 || mode == 2) throw ArmMemoryFault(address, (page ? 11 : 9) | (domain << 4), write);
-    if (mode == 3) return; // Domain manager bypasses access permissions.
     bool allowed = false;
     switch (ap) {
     case 0: // Legacy S/R combinations, retained with the cached translation
@@ -453,8 +478,39 @@ void Cp15::checkAccess(CpuId id, uint32_t address, const MmuMap &map, bool write
     case 5: allowed = !user && !write; break;
     case 6: case 7: allowed = !write; break;
     }
-    if (!allowed || (instruction && xn))
+    return allowed && !(instruction && xn);
+}
+
+void Cp15::checkAccess(CpuId id, uint32_t address, const MmuMap &map, bool write, bool instruction, bool user) {
+    unsigned domain = map.attributes & 15;
+    bool page = map.attributes & BIT(4);
+    unsigned mode = (domainRegs[id] >> (domain * 2)) & 3;
+    if (mode == 0 || mode == 2) throw ArmMemoryFault(address, (page ? 11 : 9) | (domain << 4), write);
+    if (mode == 3) return; // Domain manager bypasses access permissions.
+    if (!accessAllowed(address, map, write, instruction, user))
         throw ArmMemoryFault(address, (page ? 15 : 13) | (domain << 4), write);
+}
+
+void Cp15::resolveFast(CpuId id, MmuMap &map, uint32_t address) {
+    map.fastTag = fastTags[id];
+    map.fast = 0;
+    map.policy = 0;
+    // Cache diagnostics and OS logging observe each access
+    if (cacheDiagnostics || LOG_LEVEL > 3) return;
+    // Only AXI WRAM and FCRAM respond to every access, so anything else may raise a bus fault
+    if (map.addr < 0x1FF80000 || map.addr >= 0x28000000) return;
+    unsigned mode = (domainRegs[id] >> ((map.attributes & 15) * 2)) & 3;
+    if (mode != 1 && mode != 3) return;
+    for (unsigned kind = 0; kind < 6; ++kind) {
+        // Legacy subpages can differ in permissions, so require all four to agree
+        bool user = kind & 1, write = (kind >> 1) == 1, instruction = (kind >> 1) == 2;
+        bool allowed = write ? map.write : map.read;
+        for (uint32_t subpage = 0; mode == 1 && subpage < 0x1000; subpage += 0x400)
+            allowed = allowed && accessAllowed((address & ~0xFFFU) | subpage, map, write, instruction, user);
+        if (allowed) map.fast |= BIT(kind);
+    }
+    if (map.attributes & BIT(7)) map.fast |= FAST_ASID;
+    map.policy = cachePolicy11(id, memoryAttributes(id, map));
 }
 
 void Cp15::recordFault(CpuId id, uint32_t address, uint32_t status, bool instruction, bool write) {
@@ -511,9 +567,17 @@ void Cp15::prefetchData(CpuId id, uint32_t address) {
     } catch (const ArmMemoryFault&) {}
 }
 
+void Cp15::invalidateFast(CpuId id) {
+    // Have fast accesses resolved again, and on overflow drop them all to avoid false positives
+    if (++fastTags[id]) return;
+    for (auto &map : mmuMaps[id]) map.fastTag = 0;
+    fastTags[id] = 1;
+}
+
 void Cp15::mmuInvalidate(CpuId id) {
     // Increment the MMU tag to invalidate maps and reset on overflow to avoid false positives
     core.arms[id].invalidatePc();
+    invalidateFast(id);
     if (++mmuTags[id]) return;
     memset(mmuMaps[id], 0, sizeof(mmuMaps[id]));
     mmuTags[id] = 1;
@@ -525,6 +589,7 @@ void Cp15::invalidateAsid(CpuId id, uint8_t asid) {
     // Start a new generation of the ASID so its entries no longer match, sparing global ones.
     // Entries hold 24 bits of it, so drop everything on overflow to avoid false positives.
     if (!(++asidGenerations[id][asid] & 0xFFFFFF)) mmuInvalidate(id);
+    updateAsidTag(id);
     core.arms[id].invalidatePc();
 }
 
@@ -543,7 +608,7 @@ void Cp15::invalidateMva(CpuId id, uint32_t value, bool allAsids) {
             ((map.attributes & BIT(5)) ? 0xFFFF0000 : 0xFFFFF000) :
             ((map.descriptor & BIT(18)) ? 0xFF000000 : 0xFFF00000);
         if (((i << 12) & mask) != (value & mask)) continue;
-        if (allAsids || !(map.attributes & BIT(7)) || uint8_t(map.asidTag) == uint8_t(value)) map.tag = 0;
+        if (allAsids || !(map.attributes & BIT(7)) || uint8_t(map.asidTag) == uint8_t(value)) map.tag = map.fastTag = 0;
     }
     core.arms[id].invalidatePc();
 }
@@ -572,7 +637,7 @@ void Cp15::updateEntry(CpuId id, uint32_t address) {
             if (locked.mapping.tag)
                 for (uint32_t page = locked.virtualBase >> 12;
                      page <= ((locked.virtualBase | ~locked.mask) >> 12); ++page)
-                    mmuMaps[id][page].tag = 0;
+                    mmuMaps[id][page].tag = mmuMaps[id][page].fastTag = 0;
             locked.mapping = map;
             locked.mapping.tag = 1;
             locked.mask = (map.attributes & BIT(4)) ?
@@ -589,6 +654,7 @@ void Cp15::updateEntry(CpuId id, uint32_t address) {
     map.addr = (address & ~0xFFF);
     map.tag = mmuTags[id];
     map.asidTag = currentAsidTag(id);
+    map.fastTag = 0; // Resolved by the access that asked for the entry
 }
 
 void Cp15::updateMap9(uint32_t start, uint32_t end) {
@@ -644,6 +710,24 @@ template <typename T> T Cp15::readCode(CpuId id, uint32_t address) {
 }
 
 template <typename T> T Cp15::read(CpuId id, uint32_t address, bool forceUser) {
+    if (id != ARM9) {
+        // Skip the checks for an aligned access to a page that was found not to need them
+        ArmInterp &cpu = core.arms[id];
+        MmuMap &map = mmuMaps[id][address >> 12];
+        bool user = forceUser || (cpu.cpsr & 31) == 0x10;
+        if (fastAccess(id, map, FAST_READ << user) && !(address & (sizeof(T) - 1))) {
+            cpu.dataAccessFailed = false;
+            uint8_t *data = map.read + (address & 0xFFF);
+            if (map.policy) data = dataCacheAccess(id, map.addr | (address & 0xFFF), data, false, map.policy);
+            T value = 0;
+            for (uint32_t i = 0; i < sizeof(T); i++)
+                value |= T(data[i]) << (i << 3);
+            if (cpu.cpsr & BIT(9)) value = reverseBytes(value);
+            if ((core.watchReads & BIT(id)) && core.observingData)
+                core.memoryAccess(id, address, sizeof(T), false, value);
+            return value;
+        }
+    }
     core.arms[id].dataAccessFailed = false;
     T value = readImpl<T>(id, address, forceUser);
     if (id != ARM9 && (core.arms[id].cpsr & BIT(9))) value = reverseBytes(value);
@@ -680,6 +764,7 @@ template <typename T> T Cp15::readImpl(CpuId id, uint32_t address, bool forceUse
         MmuMap &map = mmuMaps[id][address >> 12];
         if (!mapValid(id, map))
             updateEntry(id, address);
+        if (map.fastTag != fastTags[id]) resolveFast(id, map, address);
         checkAccess(id, address, map, false, instruction, forceUser || (core.arms[id].cpsr & 31) == 0x10);
         physicalAddress = map.addr | (address & 0xFFF);
         domain = (map.attributes & 15) << 4;
@@ -718,6 +803,27 @@ template <typename T> T Cp15::readImpl(CpuId id, uint32_t address, bool forceUse
 }
 
 template <typename T> void Cp15::write(CpuId id, uint32_t address, T value, bool forceUser) {
+    if (id != ARM9) {
+        // Skip the checks as for reads, unless another core's exclusive reservation could be affected
+        ArmInterp &cpu = core.arms[id];
+        MmuMap &map = mmuMaps[id][address >> 12];
+        bool user = forceUser || (cpu.cpsr & 31) == 0x10;
+        bool reserved = false;
+        for (int i = ARM11A; i < ARM9; ++i)
+            reserved |= core.arms[i].exclusive && i != id;
+        if (fastAccess(id, map, FAST_WRITE << user) && !(address & (sizeof(T) - 1)) && !reserved) {
+            cpu.dataAccessFailed = false;
+            T busValue = (cpu.cpsr & BIT(9)) ? reverseBytes(value) : value;
+            ++*map.memTag;
+            uint8_t *data = map.write + (address & 0xFFF);
+            if (map.policy) data = dataCacheAccess(id, map.addr | (address & 0xFFF), data, true, map.policy);
+            for (uint32_t i = 0; i < sizeof(T); i++)
+                data[i] = busValue >> (i << 3);
+            if ((core.watchWrites & BIT(id)) && core.observingData)
+                core.memoryAccess(id, address, sizeof(T), true, value);
+            return;
+        }
+    }
     core.arms[id].dataAccessFailed = false;
     T busValue = (id != ARM9 && (core.arms[id].cpsr & BIT(9))) ? reverseBytes(value) : value;
     try { writeImpl<T>(id, address, busValue, forceUser); }
@@ -754,6 +860,7 @@ template <typename T> void Cp15::writeImpl(CpuId id, uint32_t address, T value, 
         MmuMap &map = mmuMaps[id][address >> 12];
         if (!mapValid(id, map))
             updateEntry(id, address);
+        if (map.fastTag != fastTags[id]) resolveFast(id, map, address);
         checkAccess(id, address, map, true, false, forceUser || (core.arms[id].cpsr & 31) == 0x10);
         physicalAddress = map.addr | (address & 0xFFF);
         domain = (map.attributes & 15) << 4;
@@ -954,7 +1061,7 @@ void Cp15::writeReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp, uint32_t value
         switch ((cn << 16) | (cm << 8) | cp) {
             // ACTLR stores prediction, cache policy, SMP and parity controls.
             // SMP participates in data-cache policy; prediction timing is absent.
-            case 0x010001: auxiliaryRegs[id] = value & 0x7F; return;
+            case 0x010001: auxiliaryRegs[id] = value & 0x7F; updateSnoopPeers(); invalidateFast(); return;
             case 0x010002: coprocessorAccess[id] = value & 0x00F00000; return;
             case 0x090000: dataCacheLockdown[id] = value & 0xF; return;
             case 0x0A0000: lockdownRegs[id] = value & 0x1C000001; return;
@@ -963,13 +1070,14 @@ void Cp15::writeReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp, uint32_t value
                 // Reserved type 3 reads as zero in the all-ones hardware probe.
                 for (unsigned shift = 0; shift < 16; shift += 2)
                     if (((primaryRemap[id] >> shift) & 3) == 3) primaryRemap[id] &= ~(3U << shift);
+                invalidateFast(id);
                 return;
-            case 0x0A0201: normalRemap[id] = value & 0xCFFFCFFF; return;
+            case 0x0A0201: normalRemap[id] = value & 0xCFFFCFFF; invalidateFast(id); return;
             case 0x010000: return writeCtrl11(id, value); // Control
             case 0x020000: return writeTlbBase0(id, value); // TLB base 0
             case 0x020001: return writeTlbBase1(id, value); // TLB base 1
             case 0x020002: return writeTlbCtrl(id, value); // TLB control
-            case 0x030000: domainRegs[id] = value; core.arms[id].invalidatePc(); return;
+            case 0x030000: domainRegs[id] = value; core.arms[id].invalidatePc(); invalidateFast(id); return;
             case 0x050000: dataFaultRegs[id] = value & 0x1CFF; return;
             case 0x050001: instructionFaultRegs[id] = value & 0x100F; return;
             case 0x060000: faultAddressRegs[id] = value; return;
@@ -997,8 +1105,8 @@ void Cp15::writeReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp, uint32_t value
             case 0x080701: return invalidateMva(id, value, false); // Invalidate TLB by MVA+ASID (stub)
             case 0x080702: return invalidateAsid(id, uint8_t(value)); // Invalidate TLB by ASID (stub)
             case 0x080703: return invalidateMva(id, value, true); // Invalidate TLB by MVA (stub)
-            case 0x0D0000: fcseRegs[id] = value & 0xFE000000; core.arms[id].invalidatePc(); return;
-            case 0x0D0001: contextIdRegs[id] = value; core.arms[id].invalidatePc(); return;
+            case 0x0D0000: fcseRegs[id] = value & 0xFE000000; core.arms[id].invalidatePc(); invalidateFast(id); return;
+            case 0x0D0001: contextIdRegs[id] = value; core.arms[id].invalidatePc(); updateAsidTag(id); return;
             case 0x0D0002: return writeThreadId(id, 0, value); // Thread ID 0
             case 0x0D0003: return writeThreadId(id, 1, value); // Thread ID 1
             case 0x0D0004: return writeThreadId(id, 2, value); // Thread ID 2
@@ -1114,6 +1222,7 @@ void Cp15::checkDoubleAlignment(CpuId id, uint32_t address, bool write) {
 void Cp15::writeCtrl11(CpuId id, uint32_t value) {
     // Set writable control bits on the ARM11
     ctrlRegs[id] = (ctrlRegs[id] & ~0x32C0BB07) | (value & 0x32C0BB07);
+    invalidateFast(id);
     mmuEnables[id] = (ctrlRegs[id] & BIT(0));
     core.arms[id].invalidatePc();
     exceptAddrs[id] = (ctrlRegs[id] & BIT(13)) ? 0xFFFF0000 : 0x00000000;

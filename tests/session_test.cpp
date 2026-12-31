@@ -6366,6 +6366,57 @@ static void testTtbrPreservesTlb(ScriptSession& session) {
     session.systemType = originalSystem; session.start(true);
 }
 
+static void testFastAccessInvalidation(ScriptSession& session) {
+    // Accesses to a page skip their checks after the first one, until something
+    // that the checks depend on changes. No TLB maintenance takes place here.
+    int originalSystem = session.systemType;
+    session.systemType = 2; session.start(true);
+    auto& core = *session.core; auto& cp = core.cp15;
+    const uint32_t table = 0x20000000, va = 0x50000000, pa = 0x20100000;
+    for (int i = 0; i < MAX_CPUS; ++i) core.arms[i].halt(0xFF);
+    for (int i = ARM11A; i < ARM9; ++i) {
+        CpuId id = CpuId(i); auto& cpu = core.arms[id];
+        auto faults = [&](bool write) {
+            try {
+                if (write) cp.write<uint32_t>(id, va, 0x55555555);
+                else cp.read<uint32_t>(id, va);
+            } catch (const ArmMemoryFault&) { return true; }
+            return false;
+        };
+        // Privileged read/write and user read-only, in domain 1 as a client.
+        cpu.debugWriteRegister("cpsr", 0xDF);
+        core.memory.write<uint32_t>(id, table + 0x500 * 4, pa | (2 << 10) | (1 << 5) | 2);
+        core.memory.write<uint32_t>(id, pa, 0x11111111);
+        cp.writeReg(id, 2, 0, 0, table); cp.writeReg(id, 3, 0, 0, 1 << 2);
+        cp.writeReg(id, 1, 0, 0, BIT(23) | 1);
+        cp.mmuInvalidate(id);
+        check(cp.read<uint32_t>(id, va) == 0x11111111 && cp.read<uint32_t>(id, va) == 0x11111111,
+              "Privileged read of mapped page failed");
+        check(!faults(true) && core.memory.read<uint32_t>(id, pa) == 0x55555555, "Privileged write of mapped page failed");
+        for (int pass = 0; pass < 2; ++pass) {
+            cpu.debugWriteRegister("cpsr", 0xD0);
+            check(!faults(false) && faults(true), "User access used privileged permissions");
+            cpu.debugWriteRegister("cpsr", 0xDF);
+            check(!faults(false) && !faults(true), "Privileged access used user permissions");
+        }
+        // Domain access control applies to translations that are already cached.
+        cp.writeReg(id, 3, 0, 0, 0);
+        check(faults(false) && faults(true), "Access ignored its domain becoming inaccessible");
+        cp.writeReg(id, 3, 0, 0, 3 << 2);
+        cpu.debugWriteRegister("cpsr", 0xD0);
+        check(!faults(true), "Manager domain did not bypass permissions");
+        cp.writeReg(id, 3, 0, 0, 1 << 2);
+        check(faults(true) && !faults(false), "Access ignored its domain becoming a client");
+        cpu.debugWriteRegister("cpsr", 0xDF);
+        // The address is not backed by anything once it is no longer translated.
+        cp.writeReg(id, 1, 0, 0, 0);
+        check(faults(false) && faults(true), "Access used a translation with the MMU disabled");
+        cp.writeReg(id, 1, 0, 0, BIT(23) | 1);
+        check(cp.read<uint32_t>(id, va) == 0x55555555, "Access failed after enabling the MMU again");
+        cp.writeReg(id, 1, 0, 0, 0);
+    }
+    session.systemType = originalSystem; session.start(true);
+}
 static void testFcse(ScriptSession& session) {
     int originalSystem = session.systemType;
     session.systemType = 2; session.start(true);
@@ -13883,6 +13934,7 @@ static const struct {
     {"testMmuAsids", testMmuAsids},
     {"testMmuMvaInvalidation", testMmuMvaInvalidation},
     {"testFcse", testFcse},
+    {"testFastAccessInvalidation", testFastAccessInvalidation},
     {"testTtbrPreservesTlb", testTtbrPreservesTlb},
     {"testMpu9", testMpu9},
     {"testModelOverrides", testModelOverrides},
