@@ -80,3 +80,15 @@ limits](docs/scripting.md#direct-homebrew-firm-loading).
 `nix build` builds the application and runs the scripting tests. `make test` also runs the
 synthetic firmware tests directly (requires Python 3). When using a Git checkout, add new
 source files to Git before `nix build`, or use `nix build path:.` to include untracked files.
+
+`make test-firmware` boots real firmware, which the tests above can't cover. It isn't part of
+`make test` because you need to provide your own dumps:
+
+    make test-firmware FIRMWARE_ARGS="--boot9 boot9.bin --boot11 boot11.bin --nand nand.bin \
+        --sd sd.img --firm GodMode9.firm"
+
+This boots the NAND to the HOME Menu and launches an application, and boots the FIRM until it
+responds to buttons. Paths can also be set with variables such as `THREEBEANS_NAND`, and checks
+without their files are skipped. The files are never modified. If the first HOME Menu slot isn't
+an application, give the position of one with `--launch X,Y`. Screenshots are kept for each run;
+run `python3 tests/test_firmware.py --help` for all options.

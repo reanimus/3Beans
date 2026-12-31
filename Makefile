@@ -134,7 +134,7 @@ clean:
 	rm -rf $(BUILD)
 	rm -f $(NAME)
 
-.PHONY: test
+.PHONY: test test-firmware
 $(BUILD)/tests/session-test: tests/session_test.cpp $(wildcard tests/fixtures/*.inc) $(filter-out $(BUILD)/src/desktop/% $(BUILD)/icon-windows.o,$(OFILES)) $(LUA_LIB)
 	@mkdir -p $(dir $@)
 	$(CXX) -o $@ $(ARGS) $(INCS) $(filter-out %.inc,$^) $(LIBS)
@@ -146,3 +146,7 @@ test: $(NAME) $(BUILD)/tests/session-test
 	python3 tests/fixtures/vfp_sqrt_reference.py
 	python3 tests/fixtures/vfp_accumulate_reference.py
 	python3 tests/test_scripting.py ./$(NAME) ./$(BUILD)/tests/session-test
+
+# Boots dumps given by THREEBEANS_* variables or FIRMWARE_ARGS; see README.md
+test-firmware: $(NAME)
+	python3 tests/test_firmware.py ./$(NAME) $(FIRMWARE_ARGS)
