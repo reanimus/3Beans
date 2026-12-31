@@ -191,7 +191,7 @@ void Memory::updateMap(bool arm9, uint32_t start, uint32_t end) {
         core.cp15.mmuInvalidate(CpuId(i));
 }
 
-uint32_t Memory::cpuBusFault(CpuId id, uint32_t address, unsigned width, bool write, bool instruction) {
+uint32_t Memory::decodeBusFault(CpuId id, uint32_t address, unsigned width, bool write, bool instruction) {
     // Decode documented physical bus windows, independently of implemented host
     // pointers/registers. AXI routes an address with no slave to DECERR.
     uint64_t end = uint64_t(address) + width;

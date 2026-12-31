@@ -72,7 +72,14 @@ public:
     void invalidateRange(uint32_t base, uint32_t offset, uint32_t length);
     void updateMap(bool arm9, uint32_t start, uint32_t end);
     // CPU bus checks are separate from raw debugger/device memory access.
-    uint32_t cpuBusFault(CpuId id, uint32_t address, unsigned width, bool write, bool instruction);
+    uint32_t cpuBusFault(CpuId id, uint32_t address, unsigned width, bool write, bool instruction) {
+        // AXI WRAM and FCRAM always respond, as does the ARM9's own RAM
+        uint64_t end = uint64_t(address) + width;
+        if ((address >= 0x1FF80000 && end <= 0x28000000) ||
+            (id == ARM9 && address >= 0x8000000 && end <= 0x8100000)) return 0;
+        return decodeBusFault(id, address, width, write, instruction);
+    }
+    uint32_t decodeBusFault(CpuId id, uint32_t address, unsigned width, bool write, bool instruction);
     uint32_t readCfg11CdmaPeripherals() const { return cfg11CdmaPeripherals; }
 
     template <typename T> T read(CpuId id, uint32_t address);
