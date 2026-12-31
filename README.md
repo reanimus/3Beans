@@ -90,5 +90,6 @@ source files to Git before `nix build`, or use `nix build path:.` to include unt
 This boots the NAND to the HOME Menu and launches an application, and boots the FIRM until it
 responds to buttons. Paths can also be set with variables such as `THREEBEANS_NAND`, and checks
 without their files are skipped. The files are never modified. If the first HOME Menu slot isn't
-an application, give the position of one with `--launch X,Y`. Screenshots are kept for each run;
+an application, give the position of one with `--launch X,Y`. Add `--data-cache 1` to check the
+faster ARM11 data cache setting as well. Screenshots are kept for each run;
 run `python3 tests/test_firmware.py --help` for all options.

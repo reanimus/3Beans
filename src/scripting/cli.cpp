@@ -20,6 +20,7 @@ const char* commandHelp() {
            "              [--boot9 file] [--boot11 file] [--timeout seconds] [--config-dir directory]\n"
            "              [--skip-unhandled-instructions ARM9,ARM11] [--trap-unhandled-instructions ARM9,ARM11]\n"
            "              [--copy-on-write] [--trap-unknown-registers] [--system-type 0|1|2] [--unit-type 0|1|2|3]\n"
+           "              [--data-cache 0|1]\n"
            "--version prints build identity and exits; --help prints this help.\n"
            "--trap-unknown-registers stops on unknown MMIO, CP15 and I2C register accesses.\n"
            "--copy-on-write keeps SD, NAND and MCU RAM writes in memory for this session.\n"
@@ -28,6 +29,7 @@ const char* commandHelp() {
            "Unhandled instructions trap by default. --skip-unhandled-instructions logs and skips selected CPU types.\n"
            "--trap-unhandled-instructions re-enables traps; last option per CPU type wins (all cores). UDF always traps.\n"
            "--system-type: 0=automatic, 1=Old 3DS, 2=New 3DS; --unit-type: 0=retail, 1/2/3=development.\n"
+           "--data-cache: 0=model the ARM11 data caches throughout, 1=only until the ARM11 leaves its boot ROM (faster).\n"
            "Boot paths and hardware model override saved settings for this process only, on start/reset.\n";
 }
 void LaunchOptions::parse(int argc, char** argv) {
@@ -54,17 +56,17 @@ void LaunchOptions::parse(int argc, char** argv) {
             continue;
         }
         if (arg != "--script" && arg != "--sd" && arg != "--nand" && arg != "--boot9" && arg != "--boot11" &&
-            arg != "--system-type" && arg != "--unit-type" &&
+            arg != "--system-type" && arg != "--unit-type" && arg != "--data-cache" &&
             arg != "--skip-unhandled-instructions" && arg != "--trap-unhandled-instructions" && arg != "--firm" && arg != "--timeout" && arg != "--config-dir")
             throw std::runtime_error("Unknown option: " + arg);
         if (++i == argc)
             throw std::runtime_error("Missing value for " + arg);
         std::string value = argv[i];
-        if (arg == "--system-type" || arg == "--unit-type") {
-            char maximum = arg == "--system-type" ? '2' : '3';
+        if (arg == "--system-type" || arg == "--unit-type" || arg == "--data-cache") {
+            char maximum = arg == "--system-type" ? '2' : arg == "--unit-type" ? '3' : '1';
             if (value.size() != 1 || value[0] < '0' || value[0] > maximum)
                 throw std::runtime_error(arg + " requires an integer from 0 to " + maximum);
-            (arg == "--system-type" ? systemType : unitType) = value[0] - '0';
+            (arg == "--system-type" ? systemType : arg == "--unit-type" ? unitType : dataCacheModel) = value[0] - '0';
         }
         else if (arg == "--trap-unhandled-instructions" || arg == "--skip-unhandled-instructions") {
             size_t start = 0;
@@ -107,6 +109,7 @@ void LaunchOptions::apply(ScriptSession& session) const {
     session.trapUnhandled = trapUnhandled;
     session.systemType = systemType;
     session.unitType = unitType;
+    session.dataCacheModel = dataCacheModel;
     for (auto& p : paths)
         session.setPath(p.first, p.second);
     if (headless)

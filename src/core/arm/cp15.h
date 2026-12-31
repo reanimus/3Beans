@@ -75,6 +75,8 @@ public:
     uint8_t *getReadPtr(CpuId id, uint32_t address, bool instruction = true, unsigned width = 1);
 
     void mmuInvalidate(CpuId id);
+    void stopDataCache();
+    bool dataCacheStopped() const { return dataCacheOff; }
     void invalidateFast(CpuId id);
     void invalidateFast() { for (int i = 0; i < MAX_CPUS - 1; ++i) invalidateFast(CpuId(i)); }
     void recordFault(CpuId id, uint32_t address, uint32_t status, bool instruction, bool write = false);
@@ -121,6 +123,7 @@ private:
     uint32_t dataTags[4][128][4] = {};
     uint8_t dataLines[4][128][4][32] = {};
     uint8_t dataVictim[4][128] = {};
+    bool dataCacheOff = false; // Accesses go straight to memory, with every line invalid
     uint8_t snoopPeers[4] = {}; // Other cores taking part in coherency
     void updateSnoopPeers();
     uint8_t *dataCacheAccess(CpuId id, uint32_t physical, uint8_t *memory, bool write, unsigned policy);

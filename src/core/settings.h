@@ -35,6 +35,7 @@ namespace Settings {
     extern int fpsLimiter;
     extern int cartAutoBoot;
     extern int dspBackend;
+    extern int dataCacheModel;
     extern int threadedGpu;
     extern int gpuRenderer;
     extern int gpuVtxShader;

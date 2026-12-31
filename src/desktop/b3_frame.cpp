@@ -39,6 +39,8 @@ enum FrameEvent {
     CART_AUTO_BOOT,
     DSP_INTERP,
     DSP_HLE,
+    DATA_CACHE_ACCURATE,
+    DATA_CACHE_BOOT_ROM,
     GPU_SETTINGS,
     PATH_SETTINGS,
     INPUT_BINDINGS,
@@ -59,6 +61,8 @@ EVT_MENU(FPS_LIMITER, b3Frame::fpsLimiter)
 EVT_MENU(CART_AUTO_BOOT, b3Frame::cartAutoBoot)
 EVT_MENU(DSP_INTERP, b3Frame::dspBackend<0>)
 EVT_MENU(DSP_HLE, b3Frame::dspBackend<1>)
+EVT_MENU(DATA_CACHE_ACCURATE, b3Frame::dataCacheModel<0>)
+EVT_MENU(DATA_CACHE_BOOT_ROM, b3Frame::dataCacheModel<1>)
 EVT_MENU(GPU_SETTINGS, b3Frame::gpuSettings)
 EVT_MENU(PATH_SETTINGS, b3Frame::pathSettings)
 EVT_MENU(INPUT_BINDINGS, b3Frame::inputBindings)
@@ -91,11 +95,17 @@ b3Frame::b3Frame(): wxFrame(nullptr, wxID_ANY, "3Beans"), session(false), mutex(
     dspMenu->AppendRadioItem(DSP_INTERP, "&Interpreter");
     dspMenu->AppendRadioItem(DSP_HLE, "&HLE");
 
+    // Set up the ARM11 data cache submenu
+    wxMenu *dataCacheMenu = new wxMenu();
+    dataCacheMenu->AppendRadioItem(DATA_CACHE_ACCURATE, "&Accurate");
+    dataCacheMenu->AppendRadioItem(DATA_CACHE_BOOT_ROM, "&Boot ROM Only (Faster)");
+
     // Set up the settings menu
     wxMenu *settingsMenu = new wxMenu();
     settingsMenu->AppendCheckItem(FPS_LIMITER, "&FPS Limiter");
     settingsMenu->AppendCheckItem(CART_AUTO_BOOT, "&Cart Auto-Boot");
     settingsMenu->AppendSubMenu(dspMenu, "&DSP Backend");
+    settingsMenu->AppendSubMenu(dataCacheMenu, "&ARM11 Data Cache");
     settingsMenu->AppendSeparator();
     settingsMenu->Append(GPU_SETTINGS, "&GPU Settings");
     settingsMenu->Append(PATH_SETTINGS, "&Path Settings");
@@ -139,6 +149,7 @@ b3Frame::b3Frame(): wxFrame(nullptr, wxID_ANY, "3Beans"), session(false), mutex(
     settingsMenu->Check(FPS_LIMITER, Settings::fpsLimiter);
     settingsMenu->Check(CART_AUTO_BOOT, Settings::cartAutoBoot);
     dspMenu->Check(DSP_INTERP + std::min(Settings::dspBackend, 1), true);
+    dataCacheMenu->Check(DATA_CACHE_ACCURATE + std::min(Settings::dataCacheModel, 1), true);
 
     // Start the display update timer and the audio output stream
     dispTimer = new wxTimer(this, UPDATE_DISPLAY);
@@ -413,6 +424,11 @@ void b3Frame::cartAutoBoot(wxCommandEvent &event) {
 template <int i> void b3Frame::dspBackend(wxCommandEvent &event) {
     // Set the DSP backend to a specific value
     enqueue([this] { std::lock_guard<std::recursive_mutex> lock(mutex); Settings::dspBackend = i; Settings::save(); });
+}
+
+template <int i> void b3Frame::dataCacheModel(wxCommandEvent &event) {
+    // Set how long the ARM11 data caches are modelled, from the next start
+    enqueue([this] { std::lock_guard<std::recursive_mutex> lock(mutex); Settings::dataCacheModel = i; Settings::save(); });
 }
 
 void b3Frame::gpuSettings(wxCommandEvent &event) {

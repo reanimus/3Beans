@@ -70,6 +70,7 @@ struct BootConfig {
     std::shared_ptr<StorageOverlay> storage;
     int systemType = Settings::systemType;
     int unitType = Settings::unitType;
+    int dataCacheModel = Settings::dataCacheModel; // 0: Throughout, 1: Until the ARM11 leaves its boot ROM
     bool trapUnknownRegisters = false;
     bool sdInserted = true, sdWriteProtected = false;
     unsigned trapUnhandled = TrapArm9 | TrapArm11;

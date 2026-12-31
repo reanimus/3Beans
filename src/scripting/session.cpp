@@ -213,6 +213,8 @@ void ScriptSession::start(bool reset) {
         return;
     if (systemType < -1 || systemType > 2 || unitType < -1 || unitType > 3)
         throw std::runtime_error("Hardware model override out of range");
+    if (dataCacheModel < -1 || dataCacheModel > 1)
+        throw std::runtime_error("Data cache model override out of range");
     auto p = paths("effective");
     readable(p["boot9"], false, 0x10000);
     readable(p["boot11"], false, 0x10000);
@@ -229,6 +231,7 @@ void ScriptSession::start(bool reset) {
     }
     if (systemType >= 0) config.systemType = systemType;
     if (unitType >= 0) config.unitType = unitType;
+    if (dataCacheModel >= 0) config.dataCacheModel = dataCacheModel;
     config.sd = p["sd"];
     config.nand = p["nand"];
     config.boot9 = p["boot9"];

@@ -89,6 +89,11 @@ contents, store buffers, exact SCU migration and transaction timing remain
 incomplete. No guest code patch, forced pointer write, PC rewrite or selective
 fault suppression is used.
 
+The dependence ends with the hook: the saved "ARM11 Data Cache" setting, or
+`--data-cache 1`, can limit the model to the time before the ARM11 first leaves
+its boot ROM. That trades the cache behaviour described here for speed in later
+software, and is not suitable for runs of the instruction-test FIRM.
+
 The pre-existing high Boot11 ROM write-alias workaround for boot9strap's
 uninitialized stack remains in `Memory::updateMap`. This run does not validate
 ROM write protection or remove that compatibility workaround.

@@ -91,6 +91,8 @@ class Emulator:
                    '--script', str(ROOT / 'tests' / 'firmware_agent.lua'), *extra]
         if args.sd:
             command += ['--sd', str(args.sd)]
+        if args.data_cache:
+            command += ['--data-cache', args.data_cache]
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
         self.watchdog = threading.Timer(args.timeout, self.process.kill)
         self.watchdog.start()
@@ -246,6 +248,8 @@ def main():
     option('mcu-ram', "3Beans' mcu_ram.bin for the NAND, to boot as it last did")
     option('firm', 'FIRM to boot directly, such as GodMode9.firm')
     parser.add_argument('--skip-nand', action='store_true', help="don't boot the HOME Menu, only the FIRM")
+    parser.add_argument('--data-cache', choices=('0', '1'),
+                        help="3beans' --data-cache option, to check the model that ends with the boot ROM")
     parser.add_argument('--launch', type=point, default=(34, 54), metavar='X,Y',
                         help='bottom screen position of an application on the HOME Menu, not one of the applets '
                              'along the top (default: the first slot, Health and Safety unless moved)')

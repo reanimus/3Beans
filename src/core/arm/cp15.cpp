@@ -25,6 +25,7 @@ void Cp15::reset() {
     // Reset relevant state for a system reboot
     memset(exceptAddrs, 0, sizeof(exceptAddrs));
     memset(mmuMaps, 0, sizeof(mmuMaps));
+    dataCacheOff = false;
     memset(tcmMap, 0, sizeof(tcmMap));
     memset(mmuEnables, 0, sizeof(mmuEnables));
     memset(tlbBase0Regs, 0, sizeof(tlbBase0Regs));
@@ -160,7 +161,7 @@ uint8_t *Cp15::fillDataLine(CpuId id, uint32_t physical, bool write, unsigned po
 FORCE_INLINE uint8_t *Cp15::dataCacheAccess(CpuId id, uint32_t physical, uint8_t *memory, bool write, unsigned policy) {
     // Debugger/host memory inspection keeps its physical-memory view and must
     // not allocate or evict guest lines.
-    if (!policy || !core.arms[id].executingInstruction) return memory;
+    if (!policy || dataCacheOff || !core.arms[id].executingInstruction) return memory;
     const uint32_t base = physical & ~31U;
     const unsigned set = (physical >> 5) & 127;
     // Only participating ARM11 caches snoop Shared Normal transactions. The
@@ -184,8 +185,15 @@ FORCE_INLINE uint8_t *Cp15::dataCacheAccess(CpuId id, uint32_t physical, uint8_t
     return fillDataLine(id, physical, write, policy);
 }
 
+void Cp15::stopDataCache() {
+    // Write every dirty line back so that memory is current, and leave the caches empty
+    for (int id = 0; id < MAX_CPUS - 1; ++id) maintainDataCache(CpuId(id), 14, 0, 0);
+    dataCacheOff = true;
+    invalidateFast();
+}
+
 void Cp15::maintainDataCache(CpuId id, unsigned cm, unsigned cp, uint32_t physical) {
-    if (id == ARM9) return;
+    if (id == ARM9 || dataCacheOff) return;
     bool clean = cm == 10 || cm == 14;
     bool invalidate = cm == 6 || cm == 7 || cm == 14;
     for (unsigned set = 0; set < 128; ++set) {
@@ -510,7 +518,7 @@ void Cp15::resolveFast(CpuId id, MmuMap &map, uint32_t address) {
         if (allowed) map.fast |= BIT(kind);
     }
     if (map.attributes & BIT(7)) map.fast |= FAST_ASID;
-    map.policy = cachePolicy11(id, memoryAttributes(id, map));
+    map.policy = dataCacheOff ? 0 : cachePolicy11(id, memoryAttributes(id, map));
 }
 
 void Cp15::recordFault(CpuId id, uint32_t address, uint32_t status, bool instruction, bool write) {

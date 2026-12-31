@@ -196,6 +196,13 @@ void Core::endFrame() {
     fpsCount++;
     frameCounter++;
 
+    // If chosen, end the data cache model once the ARM11 has left its boot ROM. Software from
+    // then on is expected to work without it, unlike boot9strap's hook into that boot ROM.
+    if (bootConfig.dataCacheModel == 1 && !cp15.dataCacheStopped()) {
+        uint32_t pc = arms[ARM11A].debugPc();
+        if (pc >= 0x20000 && pc < 0xFFFF0000) cp15.stopDataCache();
+    }
+
     // Update the FPS counter and save files every second
     std::chrono::duration<double> fpsTime = std::chrono::steady_clock::now() - lastFpsTime;
     if (fpsTime.count() >= 1.0f) {

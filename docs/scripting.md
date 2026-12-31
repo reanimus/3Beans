@@ -89,6 +89,14 @@ mode, take effect at start/reset, and persist across resets and stop/start withi
 the process. Repeated options use the last value. Omitting an option inherits its
 saved setting; explicitly specifying `0` overrides a nonzero saved value.
 
+`--data-cache 0|1` temporarily selects how long the ARM11 data caches are modelled:
+throughout (0, accurate), or only until the ARM11 first leaves its boot ROM (1,
+faster). It follows the same rules as the options above, and corresponds to the
+saved "ARM11 Data Cache" setting. With 1, the first frame to end with ARM11 core 0
+outside its boot ROM writes every dirty line back and ends the model. boot9strap
+needs it before then, and software that relies on cache contents after that
+point behaves as it would with an idealised cache.
+
 These options never change `3beans.ini`. Hardware settings dialogs continue to
 edit saved values; an active command-line override takes precedence on subsequent
 boots. A running core keeps its model snapshot until reset.

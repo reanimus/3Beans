@@ -24,6 +24,7 @@ namespace Settings {
     int fpsLimiter = 1;
     int cartAutoBoot = 0;
     int dspBackend = 0;
+    int dataCacheModel = 0;
     int threadedGpu = 0;
     int gpuRenderer = 0;
     int gpuVtxShader = 0;
@@ -41,6 +42,7 @@ namespace Settings {
         Setting("fpsLimiter", &fpsLimiter, false),
         Setting("cartAutoBoot", &cartAutoBoot, false),
         Setting("dspBackend", &dspBackend, false),
+        Setting("dataCacheModel", &dataCacheModel, false),
         Setting("threadedGpu", &threadedGpu, false),
         Setting("gpuRenderer", &gpuRenderer, false),
         Setting("gpuVtxShader", &gpuVtxShader, false),

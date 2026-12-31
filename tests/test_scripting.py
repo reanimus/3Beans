@@ -908,10 +908,12 @@ with tempfile.TemporaryDirectory(prefix='3beans-scripting-') as directory:
             run('UNIT = %d; SOC = %d\n' % (unit, 7 if system == 2 else 1) + model_script,
                 extra=['--system-type', str(system), '--unit-type', str(unit)])
     run('UNIT = 3; SOC = 7\n' + model_script) # another process still inherits the saved model
+    run('UNIT = 3; SOC = 7\n' + model_script, extra=['--data-cache', '0', '--data-cache', '1'])
     run('UNIT = 0; SOC = 1\n' + model_script,
         extra=['--system-type', '2', '--system-type', '1', '--unit-type', '3', '--unit-type', '0'])
     for option, invalid in [('--system-type', ('3', '-1', '', 'old', '1.0', '01', ' 1')),
-                            ('--unit-type', ('4', '-1', '', 'retail', '1.0', '01', ' 1'))]:
+                            ('--unit-type', ('4', '-1', '', 'retail', '1.0', '01', ' 1')),
+                            ('--data-cache', ('2', '-1', '', 'fast', '1.0', '01', ' 1'))]:
         for value in invalid:
             result = subprocess.run([binary, option, value], capture_output=True, text=True)
             assert result.returncode == 2 and option in result.stderr, result

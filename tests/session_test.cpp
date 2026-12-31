@@ -7994,6 +7994,47 @@ static void i2cWrite(Core& core, uint8_t device, uint8_t reg, uint8_t value) {
     i2cSend(core, reg, 0x80);
     i2cSend(core, value, 0x81);
 }
+static void testDataCacheBootOnly(ScriptSession& session) {
+    // The data cache model can be limited to the ARM11's time in its boot ROM,
+    // which is for as long as boot9strap depends on it.
+    int originalModel = session.dataCacheModel;
+    constexpr uint32_t code = 0x20030000, data = 0x20060020, table = 0x20080000, cached = 0x30060020;
+    for (int model : {0, 1}) {
+        session.dataCacheModel = model; session.start(true);
+        auto &core = *session.core; auto &cp = core.cp15; auto &mem = core.memory;
+        auto &cpu = core.arms[ARM11A];
+        for (auto &other : core.arms) other.halt(0xFF);
+        for (uint32_t i = 0; i < 0x4000; i += 4) mem.write<uint32_t>(ARM11A, table + i, 0);
+        mem.write<uint32_t>(ARM11A, table + 0x200 * 4, 0x20000C02); // Uncached code/table.
+        mem.write<uint32_t>(ARM11A, table + 0x300 * 4, 0x20000C0E); // Non-Shared WB.
+        cp.writeReg(ARM11A, 2, 0, 0, table); cp.writeReg(ARM11A, 3, 0, 0, 3);
+        cp.writeReg(ARM11A, 1, 0, 0, BIT(23) | BIT(22) | BIT(2) | 1);
+        auto store = [&](uint32_t value) {
+            cpu.unhalt(0xFF);
+            mem.write<uint32_t>(ARM11A, code, 0xE5801000); mem.write<uint32_t>(ARM11A, code + 4, 0xEAFFFFFE);
+            cpu.debugWriteRegister("cpsr", 0xD3); cpu.debugWriteRegister("r0", cached);
+            cpu.debugWriteRegister("r1", value); cpu.debugWriteRegister("pc", code);
+            check(session.advance(ARM11A) == "step" && cpu.debugPc() == code + 4, "Data-cache guest step failed");
+            cpu.halt(0xFF);
+        };
+        auto ram = [&]() { return mem.read<uint32_t>(ARM9, data); };
+        mem.write<uint32_t>(ARM9, data, 11);
+        // A frame that ends with the ARM11 in its boot ROM leaves the model running.
+        check(cpu.debugPc() < 0x20000 || cpu.debugPc() >= 0xFFFF0000, "ARM11 did not start in its boot ROM");
+        check(session.advance() == "frame", "Frame in the boot ROM did not complete");
+        store(22);
+        check(ram() == 11, "Data cache was not modelled in the boot ROM");
+        // The model ends with the first frame after that, keeping what was cached.
+        check(session.advance() == "frame", "Frame outside the boot ROM did not complete");
+        check(ram() == (model ? 22U : 11U), model ? "Cached data was lost when the model ended" :
+              "Data cache model ended without being limited to the boot ROM");
+        store(33);
+        check(ram() == (model ? 33U : 11U), model ? "Store was cached after the model ended" :
+              "Store was not cached");
+        check(cp.dataCacheStopped() == bool(model), "Data cache model state incorrect");
+    }
+    session.dataCacheModel = originalModel; session.start(true);
+}
 static void testArm11DataCache(ScriptSession& session) {
     session.start(true);
     auto &core = *session.core; auto &cp = core.cp15; auto &mem = core.memory;
@@ -13975,6 +14016,7 @@ static const struct {
     {"testArm11CycleCounter", testArm11CycleCounter},
     {"testClockSwitching", testClockSwitching},
     {"testArm11DataCache", testArm11DataCache},
+    {"testDataCacheBootOnly", testDataCacheBootOnly},
     {"testCacheDiagnostics", testCacheDiagnostics},
     {"testSharedCacheDiagnostics", testSharedCacheDiagnostics},
     {"testGpuCacheDiagnostics", testGpuCacheDiagnostics},

@@ -105,6 +105,7 @@ private:
     void fpsLimiter(wxCommandEvent &event);
     void cartAutoBoot(wxCommandEvent &event);
     template <int i> void dspBackend(wxCommandEvent &event);
+    template <int i> void dataCacheModel(wxCommandEvent &event);
     void gpuSettings(wxCommandEvent &event);
     void pathSettings(wxCommandEvent &event);
     void inputBindings(wxCommandEvent &event);

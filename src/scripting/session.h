@@ -48,7 +48,7 @@ class ScriptSession {
     std::string cartPath;
     bool headless;
     // -1 inherits saved settings; zero is an explicit override.
-    int systemType = -1, unitType = -1;
+    int systemType = -1, unitType = -1, dataCacheModel = -1;
     bool copyOnWrite = false;
     bool trapUnknownRegisters = false;
     bool cacheDiagnostics = false;
