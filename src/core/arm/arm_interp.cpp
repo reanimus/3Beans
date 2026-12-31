@@ -162,6 +162,18 @@ template <bool cores, bool dsp, bool debug> void ArmInterp::runFrame(Core &core)
                 TeakInterp &teak = ((DspLle*)core.dsp)->teak;
                 if (core.globalCycles >= teak.cycles)
                     teak.cycles = core.globalCycles + (teak.runOpcode() << 1);
+
+                // The DSP is often the only thing due for a while, so let it continue for as long as
+                // the next passes would run nothing else. Stop regularly so that the host is polled.
+                for (int count = 0; count < 256; count++) {
+                    uint64_t others = std::min(core.arms[ARM9].cycles, core.events[0].cycles);
+                    for (int i = 0; i < (cores ? 4 : 2); i++)
+                        others = std::min(others, core.arms[i].cycles);
+                    if (teak.cycles >= others) break;
+                    core.globalCycles = teak.cycles;
+                    teak.cycles = core.globalCycles + (teak.runOpcode() << 1);
+                    polls++;
+                }
                 core.globalCycles = std::min(core.arms[ARM9].cycles, teak.cycles);
             } else core.globalCycles = core.arms[ARM9].cycles;
             for (int i = 0; i < (cores ? 4 : 2); i++)
