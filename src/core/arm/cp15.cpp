@@ -112,14 +112,15 @@ unsigned Cp15::cachePolicy11(CpuId id, uint32_t attributes) const {
     return 2;
 }
 
-void Cp15::cleanDataLine(DataLine &line) {
-    if (!line.valid || !line.dirty) return;
-    auto &map = core.memory.memMap11[line.physical >> 12];
+void Cp15::cleanDataLine(unsigned id, unsigned set, unsigned way) {
+    uint32_t &tag = dataTags[id][set][way];
+    if ((tag & (LINE_VALID | LINE_DIRTY)) != (LINE_VALID | LINE_DIRTY)) return;
+    auto &map = core.memory.memMap11[tag >> 12];
     if (map.write) {
-        memcpy(map.write + (line.physical & 0xFFF), line.bytes, 32);
+        memcpy(map.write + (tag & 0xFE0), dataLines[id][set][way], 32);
         ++map.tag;
     }
-    line.dirty = false;
+    tag &= ~LINE_DIRTY;
 }
 
 uint8_t *Cp15::dataCacheAccess(CpuId id, uint32_t physical, uint8_t *memory, bool write, unsigned policy) {
@@ -133,32 +134,31 @@ uint8_t *Cp15::dataCacheAccess(CpuId id, uint32_t physical, uint8_t *memory, boo
     if (policy == 3) {
         for (unsigned peer = 0; peer < 4; ++peer) {
             if (peer == unsigned(id) || !smpEnabled(CpuId(peer))) continue;
-            for (auto &line : dataLines[peer][set]) {
-                if (!line.valid || !line.coherent || line.physical != base) continue;
-                cleanDataLine(line);
-                if (write) line.valid = false;
+            for (unsigned way = 0; way < 4; ++way) {
+                uint32_t &tag = dataTags[peer][set][way];
+                if ((tag & ~LINE_DIRTY) != (base | LINE_VALID | LINE_COHERENT)) continue;
+                cleanDataLine(peer, set, way);
+                if (write) tag = 0;
             }
         }
     }
-    auto &ways = dataLines[id][set];
-    DataLine *line = nullptr;
-    for (auto &candidate : ways)
-        if (candidate.valid && candidate.physical == base) { line = &candidate; break; }
-    if (!line) {
+    auto &tags = dataTags[id][set];
+    unsigned way = 0;
+    while (way < 4 && (tags[way] & ~(LINE_DIRTY | LINE_COHERENT)) != (base | LINE_VALID)) ++way;
+    if (way == 4) {
         unsigned locked = dataCacheLockdown[id] & 15;
         if (locked == 15) locked = 14; // All locked behaves as way 0 unlocked.
         auto &victim = dataVictim[id][set];
         while (locked & BIT(victim)) victim = (victim + 1) & 3;
-        line = &ways[victim];
+        way = victim;
         victim = (victim + 1) & 3;
-        cleanDataLine(*line);
-        line->physical = base; line->valid = true; line->dirty = false;
-        line->coherent = policy == 3;
+        cleanDataLine(id, set, way);
+        tags[way] = base | LINE_VALID | (policy == 3 ? LINE_COHERENT : 0);
         const auto &map = core.memory.memMap11[physical >> 12];
-        memcpy(line->bytes, map.read + (base & 0xFFF), 32);
+        memcpy(dataLines[id][set][way], map.read + (base & 0xFFF), 32);
     }
-    if (write) line->dirty = true;
-    return line->bytes + (physical & 31);
+    if (write) tags[way] |= LINE_DIRTY;
+    return dataLines[id][set][way] + (physical & 31);
 }
 
 void Cp15::maintainDataCache(CpuId id, unsigned cm, unsigned cp, uint32_t physical) {
@@ -168,11 +168,11 @@ void Cp15::maintainDataCache(CpuId id, unsigned cm, unsigned cp, uint32_t physic
     for (unsigned set = 0; set < 128; ++set) {
         if (cp && set != ((physical >> 5) & 127)) continue;
         for (unsigned way = 0; way < 4; ++way) {
-            auto &line = dataLines[id][set][way];
-            if (cp == 1 && (!line.valid || line.physical != (physical & ~31U))) continue;
+            uint32_t &tag = dataTags[id][set][way];
+            if (cp == 1 && (tag & ~(LINE_DIRTY | LINE_COHERENT)) != ((physical & ~31U) | LINE_VALID)) continue;
             if (cp == 2 && way != (physical >> 30)) continue;
-            if (clean) cleanDataLine(line);
-            if (invalidate) { line.valid = false; line.dirty = false; }
+            if (clean) cleanDataLine(id, set, way);
+            if (invalidate) tag = 0;
         }
     }
 }
@@ -276,11 +276,11 @@ bool Cp15::cacheMaintenance(CpuId id, unsigned cm, unsigned cp, uint32_t value) 
     uintptr_t key = 0;
     uint32_t physical = value;
     if (cp == 2) {
-        auto &line = dataLines[id][(value >> 5) & 127][value >> 30];
-        if (line.valid) {
-            auto *data = core.memory.memMap11[line.physical >> 12].read;
-            if (data) key = uintptr_t(data + (line.physical & 0xFFF));
-            if (monitor && (line.physical == (core.arms[id].excAddress & ~31U)))
+        const uint32_t tag = dataTags[id][(value >> 5) & 127][value >> 30];
+        if (tag & LINE_VALID) {
+            auto *data = core.memory.memMap11[tag >> 12].read;
+            if (data) key = uintptr_t(data + (tag & 0xFE0));
+            if (monitor && ((tag & ~31U) == (core.arms[id].excAddress & ~31U)))
                 core.arms[id].exclusive = false;
         }
         maintainDataCache(id, cm, cp, value);
