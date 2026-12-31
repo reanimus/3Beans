@@ -13787,9 +13787,168 @@ static void testCpuInterfaceAliases(Core& core) {
     mem.write<uint32_t>(ARM11B, 0x17E00210, 0x71);
     check(core.interrupts.readMpIa(ARM11A, 3) == 0, "Aliased EOI did not clear active IRQ");
 }
+// Hardware tests are independent, so test_scripting.py runs each in its own process.
+static const struct {
+    const char* name;
+    void (*run)(ScriptSession& session);
+} hardwareTests[] = {
+    {"testPackedArithmetic", testPackedArithmetic},
+    {"testMediaMultiply", testMediaMultiply},
+    {"testControlAndVfpTransfers", testControlAndVfpTransfers},
+    {"testAlignmentFaults", testAlignmentFaults},
+    {"testMemoryTypeAlignment", testMemoryTypeAlignment},
+    {"testExclusiveAlignment", testExclusiveAlignment},
+    {"testRangeReadPermissions", testRangeReadPermissions},
+    {"testExclusiveMonitors", testExclusiveMonitors},
+    {"testExclusiveCoherency", testExclusiveCoherency},
+    {"testPxiHardwareFifo", testPxiHardwareFifo},
+    {"testWaitWithPendingInterrupt", testWaitWithPendingInterrupt},
+    {"testPendingPriorityMask", testPendingPriorityMask},
+    {"testInterruptLines", testInterruptLines},
+    {"testPendingActiveReadback", testPendingActiveReadback},
+    {"testSharedInterruptReadback", testSharedInterruptReadback},
+    {"testInterruptSoftwareModels", testInterruptSoftwareModels},
+    {"testHardwareEoiSources", testHardwareEoiSources},
+    {"testInterruptPreemption", testInterruptPreemption},
+    {"testCancelledInterruptDelivery", testCancelledInterruptDelivery},
+    {"testInterruptDeliveryGates", testInterruptDeliveryGates},
+    {"testInterruptWaitWake", testInterruptWaitWake},
+    {"testReturnEvents", testReturnEvents},
+    {"testBlockAbortRestart", testBlockAbortRestart},
+    {"testBlockAlignment", testBlockAlignment},
+    {"testReturnStateAlignment", testReturnStateAlignment},
+    {"testReturnStateBanks", testReturnStateBanks},
+    {"testDoubleRegisterBanks", testDoubleRegisterBanks},
+    {"testExclusiveRegisterBanks", testExclusiveRegisterBanks},
+    {"testBankedPairAborts", testBankedPairAborts},
+    {"testVfpAbortRestart", testVfpAbortRestart},
+    {"testVfpAlignment", testVfpAlignment},
+    {"testSwapAlignment", testSwapAlignment},
+    {"testDataEndianness", testDataEndianness},
+    {"testVfpComparisonFlags", testVfpComparisonFlags},
+    {"testVfpExceptionContext", testVfpExceptionContext},
+    {"testVfpComparisonExceptions", testVfpComparisonExceptions},
+    {"testVfpIntegerToFloat", testVfpIntegerToFloat},
+    {"testVfpPreciseIxe", testVfpPreciseIxe},
+    {"testVfpSingleTransferDecode", testVfpSingleTransferDecode},
+    {"testVfpPairTransferDecode", testVfpPairTransferDecode},
+    {"testFpscrWritableFields", testFpscrWritableFields},
+    {"testVfpFloatToInteger", testVfpFloatToInteger},
+    {"testVfpNarrow", testVfpNarrow},
+    {"testVfpWiden", testVfpWiden},
+    {"testVfpVectorControls", testVfpVectorControls},
+    {"testVfpBitwiseSign", testVfpBitwiseSign},
+    {"testVfpAddSubtract", testVfpAddSubtract},
+    {"testVfpHardwareArithmetic", testVfpHardwareArithmetic},
+    {"testVfpAccumulate", testVfpAccumulate},
+    {"testVfpAccumulateVectors", testVfpAccumulateVectors},
+    {"testVfpSqrt", testVfpSqrt},
+    {"testVfpSqrtVectors", testVfpSqrtVectors},
+    {"testVfpDivide", testVfpDivide},
+    {"testVfpMultiply", testVfpMultiply},
+    {"testVfpArithmeticVectors", testVfpArithmeticVectors},
+    {"testVfpDoubleMixedOperands", testVfpDoubleMixedOperands},
+    {"testVfpHardwareConversions", testVfpHardwareConversions},
+    {"testCpacr", testCpacr},
+    {"testParTlbConsistency", testParTlbConsistency},
+    {"testLockdownMappingFormats", testLockdownMappingFormats},
+    {"testTlbLockdown", testTlbLockdown},
+    {"testCp15HardwareWriteMasks", testCp15HardwareWriteMasks},
+    {"testTexRemap", testTexRemap},
+    {"testParAttributes", testParAttributes},
+    {"testSwapPermissionFaults", testSwapPermissionFaults},
+    {"testExclusiveLoadFaults", testExclusiveLoadFaults},
+    {"testExclusiveWriteFaults", testExclusiveWriteFaults},
+    {"testDataCacheLockdown", testDataCacheLockdown},
+    {"testAuxiliaryControl", testAuxiliaryControl},
+    {"testCp15UserAccess", testCp15UserAccess},
+    {"testCp15ReservedOpcodes", testCp15ReservedOpcodes},
+    {"testCp15MrcFlags", testCp15MrcFlags},
+    {"testTranslationFaults", testTranslationFaults},
+    {"testOperandRotations", testOperandRotations},
+    {"testThumbBranchOffsets", testThumbBranchOffsets},
+    {"testStackGuardAbort", testStackGuardAbort},
+    {"testMmuPermissions", testMmuPermissions},
+    {"testMmuAsids", testMmuAsids},
+    {"testMmuMvaInvalidation", testMmuMvaInvalidation},
+    {"testFcse", testFcse},
+    {"testTtbrPreservesTlb", testTtbrPreservesTlb},
+    {"testMpu9", testMpu9},
+    {"testModelOverrides", testModelOverrides},
+    {"testCp15Defaults", testCp15Defaults},
+    {"testUdf", testUdf},
+    {"testExtraTransferEncodings", testExtraTransferEncodings},
+    {"testThumbBlxSuffixEncodings", testThumbBlxSuffixEncodings},
+    {"testArm9Coprocessors", testArm9Coprocessors},
+    {"testPrimaryUndefined", testPrimaryUndefined},
+    {"testHintDecodes", testHintDecodes},
+    {"testThumbHintWake", testThumbHintWake},
+    {"testDecoderFieldAliases", testDecoderFieldAliases},
+    {"testUnhandledTraps", testUnhandledTraps},
+    {"testCp14ReadDecode", testCp14ReadDecode},
+    {"testCp14OtherDecode", testCp14OtherDecode},
+    {"testCp14HardwareCaptures", testCp14HardwareCaptures},
+    {"testCp14PermissionsAndLines", testCp14PermissionsAndLines},
+    {"testCoprocessorUndefinedPolicies", testCoprocessorUndefinedPolicies},
+    {"testVfpUndefinedDecodes", testVfpUndefinedDecodes},
+    {"testLcd", [](ScriptSession& session) { session.start(); testLcd(*session.core); }},
+    {"testCpuInterfaceAliases", [](ScriptSession& session) { session.start(true); testCpuInterfaceAliases(*session.core); }},
+    {"testSdCardState", testSdCardState},
+    {"testColdSdRead", testColdSdRead},
+    {"testSdRegisterReadEnd", testSdRegisterReadEnd},
+    {"testDspResetHold", testDspResetHold},
+    {"testSchedulerCallbackCancellation", testSchedulerCallbackCancellation},
+    {"testGpioRegisters", testGpioRegisters},
+    {"testMcuGpio", testMcuGpio},
+    {"testTouchCodec", testTouchCodec},
+    {"testPowerButton", testPowerButton},
+    {"testMcuPower", testMcuPower},
+    {"testGuestReboot", testGuestReboot},
+    {"testGpuIrqSummary", testGpuIrqSummary},
+    {"testGpuInterruptLines", testGpuInterruptLines},
+    {"testPdcPeriodicIrq", testPdcPeriodicIrq},
+    {"testPdcRegisters", testPdcRegisters},
+    {"testFirmFailureRegressions", testFirmFailureRegressions},
+    {"testArm11CycleCounter", testArm11CycleCounter},
+    {"testClockSwitching", testClockSwitching},
+    {"testArm11DataCache", testArm11DataCache},
+    {"testCacheDiagnostics", testCacheDiagnostics},
+    {"testSharedCacheDiagnostics", testSharedCacheDiagnostics},
+    {"testGpuCacheDiagnostics", testGpuCacheDiagnostics},
+    {"testGpuTransferFormats", testGpuTransferFormats},
+    {"testGpuTransferSnapshot", testGpuTransferSnapshot},
+    {"testGpuShutdown", testGpuShutdown},
+    {"testDspCacheDiagnostics", testDspCacheDiagnostics},
+    {"testDspFifoUnderflow", testDspFifoUnderflow},
+    {"testY2rFormats", testY2rFormats},
+    {"testY2rDma", testY2rDma},
+    {"testDmaCallbacks", testDmaCallbacks},
+    {"testNdmaControl", testNdmaControl},
+    {"testNdmaRequests", testNdmaRequests},
+    {"testNdmaTimers", testNdmaTimers},
+    {"testCdmaPeripheralHandshake", testCdmaPeripheralHandshake},
+    {"testCdmaControl", testCdmaControl},
+    {"testCdmaConfiguration", testCdmaConfiguration},
+    {"testCdmaRequestRouting", testCdmaRequestRouting},
+    {"testY2rDmaRouting", testY2rDmaRouting},
+    {"testCdmaInterruptLines", testCdmaInterruptLines},
+    {"testCdmaGuestIrq", testCdmaGuestIrq},
+    {"testLegacyCapture", testLegacyCapture},
+    {"testArm9ExtensionUndefined", testArm9ExtensionUndefined},
+    {"testFaultRegisterHandler", testFaultRegisterHandler},
+    {"testExternalAbortTiming", testExternalAbortTiming},
+    {"testPhysicalDecode", testPhysicalDecode},
+    {"testPhysicalBusFaults", testPhysicalBusFaults},
+    {"testSlintWidthAccumulation", testSlintWidthAccumulation},
+};
+
 int main(int argc, char** argv) {
     try {
-        check(argc == 2, "Expected temporary fixture directory");
+        check(argc == 2 || argc == 3, "Expected temporary fixture directory and optional test name");
+        if (!strcmp(argv[1], "--list")) {
+            for (const auto& test : hardwareTests) puts(test.name);
+            return 0;
+        }
         std::string dir = argv[1];
         auto digest = [](const std::string& input) {
             auto hash = Sha::digest256(reinterpret_cast<const uint8_t*>(input.data()), input.size());
@@ -13818,156 +13977,17 @@ int main(int argc, char** argv) {
         session.setPath("nand", dir + "/nand.bin");
         session.setPath("boot9", dir + "/boot9.bin");
         session.setPath("boot11", dir + "/boot11.bin");
-        testPackedArithmetic(session);
-        testMediaMultiply(session);
-        testControlAndVfpTransfers(session);
-        testAlignmentFaults(session);
-        testMemoryTypeAlignment(session);
-        testExclusiveAlignment(session);
-        testRangeReadPermissions(session);
-        testExclusiveMonitors(session);
-        testExclusiveCoherency(session);
-        testPxiHardwareFifo(session);
-        testWaitWithPendingInterrupt(session);
-        testPendingPriorityMask(session);
-        testInterruptLines(session);
-        testPendingActiveReadback(session);
-        testSharedInterruptReadback(session);
-        testInterruptSoftwareModels(session);
-        testHardwareEoiSources(session);
-        testInterruptPreemption(session);
-        testCancelledInterruptDelivery(session);
-        testInterruptDeliveryGates(session);
-        testInterruptWaitWake(session);
-        testReturnEvents(session);
-        testBlockAbortRestart(session);
-        testBlockAlignment(session);
-        testReturnStateAlignment(session);
-        testReturnStateBanks(session);
-        testDoubleRegisterBanks(session);
-        testExclusiveRegisterBanks(session);
-        testBankedPairAborts(session);
-        testVfpAbortRestart(session);
-        testVfpAlignment(session);
-        testSwapAlignment(session);
-        testDataEndianness(session);
-        testVfpComparisonFlags(session);
-        testVfpExceptionContext(session);
-        testVfpComparisonExceptions(session);
-        testVfpIntegerToFloat(session);
-        testVfpPreciseIxe(session);
-        testVfpSingleTransferDecode(session);
-        testVfpPairTransferDecode(session);
-        testFpscrWritableFields(session);
-        testVfpFloatToInteger(session);
-        testVfpNarrow(session);
-        testVfpWiden(session);
-        testVfpVectorControls(session);
-        testVfpBitwiseSign(session);
-        testVfpAddSubtract(session);
-        testVfpHardwareArithmetic(session);
-        testVfpAccumulate(session);
-        testVfpAccumulateVectors(session);
-        testVfpSqrt(session);
-        testVfpSqrtVectors(session);
-        testVfpDivide(session);
-        testVfpMultiply(session);
-        testVfpArithmeticVectors(session);
-        testVfpDoubleMixedOperands(session);
-        testVfpHardwareConversions(session);
-        testCpacr(session);
-        testParTlbConsistency(session);
-        testLockdownMappingFormats(session);
-        testTlbLockdown(session);
-        testCp15HardwareWriteMasks(session);
-        testTexRemap(session);
-        testParAttributes(session);
-        testSwapPermissionFaults(session);
-        testExclusiveLoadFaults(session);
-        testExclusiveWriteFaults(session);
-        testDataCacheLockdown(session);
-        testAuxiliaryControl(session);
-        testCp15UserAccess(session);
-        testCp15ReservedOpcodes(session);
-        testCp15MrcFlags(session);
-        testTranslationFaults(session);
-        testOperandRotations(session);
-        testThumbBranchOffsets(session);
-        testStackGuardAbort(session);
-        testMmuPermissions(session);
-        testMmuAsids(session);
-        testMmuMvaInvalidation(session);
-        testFcse(session);
-        testTtbrPreservesTlb(session);
-        testMpu9(session);
-        testModelOverrides(session);
-        testCp15Defaults(session);
-        testUdf(session);
-        testExtraTransferEncodings(session);
-        testThumbBlxSuffixEncodings(session);
-        testArm9Coprocessors(session);
-        testPrimaryUndefined(session);
-        testHintDecodes(session);
-        testThumbHintWake(session);
-        testDecoderFieldAliases(session);
-        testUnhandledTraps(session);
-        testCp14ReadDecode(session);
-        testCp14OtherDecode(session);
-        testCp14HardwareCaptures(session);
-        testCp14PermissionsAndLines(session);
-        testCoprocessorUndefinedPolicies(session);
-        testVfpUndefinedDecodes(session);
-        session.start();
-        testLcd(*session.core);
-        session.start(true);
-        testCpuInterfaceAliases(*session.core);
-        testSdCardState(session);
-        testColdSdRead(session);
-        testSdRegisterReadEnd(session);
-        testDspResetHold(session);
-        testSchedulerCallbackCancellation(session);
-        testGpioRegisters(session);
-        testMcuGpio(session);
-        testTouchCodec(session);
-        testPowerButton(session);
-        testMcuPower(session);
-        testGuestReboot(session);
-        testGpuIrqSummary(session);
-        testGpuInterruptLines(session);
-        testPdcPeriodicIrq(session);
-        testPdcRegisters(session);
-        testFirmFailureRegressions(session);
-        testArm11CycleCounter(session);
-        testClockSwitching(session);
-        testArm11DataCache(session);
-        testCacheDiagnostics(session);
-        testSharedCacheDiagnostics(session);
-        testGpuCacheDiagnostics(session);
-        testGpuTransferFormats(session);
-        testGpuTransferSnapshot(session);
-        testGpuShutdown(session);
-        testDspCacheDiagnostics(session);
-        testDspFifoUnderflow(session);
-        testY2rFormats(session);
-        testY2rDma(session);
-        testDmaCallbacks(session);
-        testNdmaControl(session);
-        testNdmaRequests(session);
-        testNdmaTimers(session);
-        testCdmaPeripheralHandshake(session);
-        testCdmaControl(session);
-        testCdmaConfiguration(session);
-        testCdmaRequestRouting(session);
-        testY2rDmaRouting(session);
-        testCdmaInterruptLines(session);
-        testCdmaGuestIrq(session);
-        testLegacyCapture(session);
-        testArm9ExtensionUndefined(session);
-        testFaultRegisterHandler(session);
-        testExternalAbortTiming(session);
-        testPhysicalDecode(session);
-        testPhysicalBusFaults(session);
-        testSlintWidthAccumulation(session);
+        const std::string only = argc > 2 ? argv[2] : "";
+        bool found = only.empty() || only == "host";
+        for (const auto& test : hardwareTests) {
+            if (!only.empty() && only != test.name) continue;
+            found = true;
+            test.run(session);
+        }
+        check(found, "Unknown test name");
+        if (!only.empty() && only != "host") return 0;
+
+        // The remaining host and scripting checks share one session.
         session.start(true);
         auto readSdMarker = [&]() {
             SdMmc& sd = session.core->sdMmcs[0];

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """CLI integration tests: no console dumps, display, sound device, or third-party Python modules."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import datetime
 import re
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -50,6 +52,50 @@ def png_first_pixel(path):
     # At the top-left all PNG filter predictors are zero.
     return raw[1:5]
 
+
+def run_native_tests(executable, root):
+    """Run each hardware test in its own process, then the timing-sensitive host checks alone."""
+    # Generous, as exhaustive instruction matrices take far longer on slow machines
+    limit = 600
+    started = time.monotonic()
+    names = subprocess.run([executable, '--list'], check=True, capture_output=True, text=True).stdout.split()
+    assert names, 'No native tests were listed'
+
+    # Leave out the sparse multi-gigabyte images that the scripting tests create
+    fixtures = [path for path in root.iterdir() if path.is_file() and path.stat().st_size <= 1 << 20]
+
+    def run_test(name):
+        begin = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix='3beans-native-') as directory:
+            for path in fixtures:
+                shutil.copy(path, directory)
+            try:
+                result = subprocess.run([executable, directory, name], cwd=directory, timeout=limit,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                output, passed = result.stdout, result.returncode == 0
+                if not passed:
+                    output += f'(exit code {result.returncode})'
+            except subprocess.TimeoutExpired as error:
+                # This is bytes even in text mode on some platforms
+                output = error.stdout or ''
+                output = output.decode(errors='replace') if isinstance(output, bytes) else output
+                output, passed = output + f'\nTimed out after {limit} seconds', False
+        return name, passed, output, time.monotonic() - begin
+
+    # Each process can use several hundred megabytes, so don't scale to every core
+    with ThreadPoolExecutor(max_workers=min(os.cpu_count() or 1, 4)) as pool:
+        results = list(pool.map(run_test, names))
+    for name, passed, output, _ in results:
+        if output.strip():
+            print(output.strip())
+        if not passed:
+            print(f'FAILED: {name}')
+    slowest = sorted(results, key=lambda result: -result[3])[:5]
+    print('Slowest native tests: ' + ', '.join(f'{name} {seconds:.1f}s' for name, _, _, seconds in slowest))
+    failed = [name for name, passed, _, _ in results if not passed]
+    assert not failed, 'Native tests failed: ' + ', '.join(failed)
+    subprocess.run([executable, str(root), 'host'], cwd=root, check=True, timeout=limit)
+    print(f'{len(names)} native session tests completed in {time.monotonic() - started:.2f}s', flush=True)
 
 with tempfile.TemporaryDirectory(prefix='3beans-scripting-') as directory:
     root = Path(directory)
@@ -994,11 +1040,7 @@ with tempfile.TemporaryDirectory(prefix='3beans-scripting-') as directory:
                                 cwd=root, capture_output=True, text=True, timeout=5)
         assert result.returncode == 0, (mutation, result.stdout, result.stderr)
     if len(sys.argv) > 2:
-        # Exhaustive instruction/exception matrices use a suite-level watchdog,
-        # separate from the guest-script deadlines exercised above.
-        started = time.monotonic()
-        subprocess.run([str(Path(sys.argv[2]).resolve()), directory], cwd=root, check=True, timeout=120)
-        print(f'Native session tests completed in {time.monotonic() - started:.2f}s')
+        run_native_tests(str(Path(sys.argv[2]).resolve()), root)
         assert png_first_pixel(root / 'desktop-latest.png') == bytes((255, 0, 0, 255))
     for args in (['--headless'], ['--unknown'], ['--script'], ['--timeout', 'nan']):
         assert subprocess.run([binary, *args], capture_output=True).returncode == 2
