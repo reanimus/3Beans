@@ -5,7 +5,7 @@ SRCS := src src/core src/core/arm src/core/convert src/core/dsp src/core/gpu src
 LUA_DIR := third_party/lua
 LUA_LIB := $(BUILD)/$(LUA_DIR)/liblua.a
 LUA_CFLAGS := -O2 -std=c++11 -x c++ -include third_party/lua_cpp.h
-ARGS := -g -O3 -flto -std=c++11 -DLOG_LEVEL=0
+ARGS := -g -O3 -flto -std=c++11 -DLOG_LEVEL=0 $(PGO_ARGS)
 LIBS := $(shell pkg-config --libs portaudio-2.0 epoxy libpng)
 INCS := -I$(BUILD) -I$(LUA_DIR) $(shell pkg-config --cflags portaudio-2.0 epoxy libpng)
 
@@ -134,7 +134,7 @@ clean:
 	rm -rf $(BUILD)
 	rm -f $(NAME)
 
-.PHONY: test test-firmware
+.PHONY: test test-firmware pgo pgo-profile
 $(BUILD)/tests/session-test: tests/session_test.cpp $(wildcard tests/fixtures/*.inc) $(filter-out $(BUILD)/src/desktop/% $(BUILD)/icon-windows.o,$(OFILES)) $(LUA_LIB)
 	@mkdir -p $(dir $@)
 	$(CXX) -o $@ $(ARGS) $(INCS) $(filter-out %.inc,$^) $(LIBS)
@@ -150,3 +150,21 @@ test: $(NAME) $(BUILD)/tests/session-test
 # Boots dumps given by THREEBEANS_* variables or FIRMWARE_ARGS; see README.md
 test-firmware: $(NAME)
 	python3 tests/test_firmware.py ./$(NAME) $(FIRMWARE_ARGS)
+
+# Makes a profile from booting the same dumps, with clang, and rebuilds using it; see README.md
+PGO := $(BUILD)/pgo
+LLVM_PROFDATA ?= llvm-profdata
+pgo-profile:
+	@$(CXX) --version | grep -q clang || { echo 'make pgo needs CXX to be clang' >&2; exit 1; }
+	@$(LLVM_PROFDATA) --version > /dev/null 2>&1 || \
+	  { echo 'make pgo needs llvm-profdata from the same LLVM as CXX; see LLVM_PROFDATA in README.md' >&2; exit 1; }
+	rm -rf $(PGO)
+	$(MAKE) BUILD=$(PGO)/generate NAME=$(PGO)/$(NAME)-generate PGO_ARGS="-fprofile-generate=$(abspath $(PGO))/raw"
+	python3 tests/test_firmware.py $(PGO)/$(NAME)-generate --required $(FIRMWARE_ARGS) --dsp-backend 0 --data-cache 0
+	python3 tests/test_firmware.py $(PGO)/$(NAME)-generate --required $(FIRMWARE_ARGS) --dsp-backend 1 --data-cache 1
+	$(LLVM_PROFDATA) merge -o $(PGO)/$(NAME).profdata $(PGO)/raw/*.profraw
+	@echo 'Profile written to $(abspath $(PGO))/$(NAME).profdata'
+
+pgo: pgo-profile
+	$(MAKE) BUILD=$(PGO)/use \
+	  PGO_ARGS="-fprofile-use=$(abspath $(PGO))/$(NAME).profdata -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"

@@ -93,3 +93,24 @@ without their files are skipped. The files are never modified. If the first HOME
 an application, give the position of one with `--launch X,Y`. Add `--data-cache 1` to check the
 faster ARM11 data cache setting as well. Screenshots are kept for each run;
 run `python3 tests/test_firmware.py --help` for all options.
+
+`make pgo` builds a faster `3beans` for your own use with profile-guided optimisation. It needs
+clang, `llvm-profdata` from the same LLVM, and the same dumps as `make test-firmware`:
+
+    make pgo FIRMWARE_ARGS="--boot9 boot9.bin --boot11 boot11.bin --nand nand.bin --sd sd.img"
+
+This builds an instrumented copy, runs the firmware checks with it under both DSP backends and
+ARM11 data cache settings, and builds again using what they executed. A HOME Menu frame took
+about 8% less CPU time in testing. The Nix development shell provides `llvm-profdata`; with
+Apple's clang, pass `LLVM_PROFDATA="xcrun llvm-profdata"`. A later `make` builds normally again
+once a source file changes. The profile only helps what the checks ran and is specific to the
+compiler, so it isn't meant for distributed builds.
+
+With Nix, one command from a checkout does the same and leaves the result in `./result`:
+
+    nix run .#pgo -- --boot9 boot9.bin --boot11 boot11.bin --nand nand.bin --sd sd.img
+
+It runs `make pgo-profile` in the development shell and then builds the `3beans-pgo` package
+with the profile. Only the profile is copied into the Nix store, never the dumps. To do the
+second step by hand, set `THREEBEANS_PROFILE` to the absolute path of `build/pgo/3beans.profdata`
+and run `nix build .#3beans-pgo --impure`. The default package is unaffected.

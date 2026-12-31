@@ -86,6 +86,12 @@ class Emulator:
         config.mkdir(exist_ok=True)
         if args.mcu_ram:
             shutil.copyfile(args.mcu_ram, config / 'mcu_ram.bin')
+        if args.dsp_backend:
+            # Settings without an option are given as saved ones, with the paths left at their defaults
+            settings = {'dspBackend': args.dsp_backend}
+            settings.update({name + 'Path': config / file for name, file in
+                             (('boot11', 'boot11.bin'), ('boot9', 'boot9.bin'), ('nand', 'nand.bin'), ('sd', 'sd.img'))})
+            (config / '3beans.ini').write_text(''.join(f'{name}={value}\n' for name, value in settings.items()))
         command = [str(args.binary), '--headless', '--copy-on-write', '--config-dir', str(config),
                    '--boot9', str(args.boot9), '--boot11', str(args.boot11), '--nand', str(args.nand),
                    '--script', str(ROOT / 'tests' / 'firmware_agent.lua'), *extra]
@@ -150,10 +156,14 @@ class Emulator:
         raise CheckFailed(f'{what} by frame {self.frame} (colors {screens.colors}, {self.send("cpus")})')
 
     def close(self):
+        # The agent returns when its input ends, which lets an instrumented build write its profile
+        try:
+            self.process.stdin.close()
+            self.process.wait(timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            self.process.kill()
+            self.process.wait()
         self.watchdog.cancel()
-        self.process.kill()
-        self.process.wait()
-        self.process.stdin.close()
         self.process.stdout.close()
         self.log.close()
 
@@ -250,6 +260,9 @@ def main():
     parser.add_argument('--skip-nand', action='store_true', help="don't boot the HOME Menu, only the FIRM")
     parser.add_argument('--data-cache', choices=('0', '1'),
                         help="3beans' --data-cache option, to check the model that ends with the boot ROM")
+    parser.add_argument('--dsp-backend', choices=('0', '1'),
+                        help='the saved DSP backend setting to use: 0 for the interpreter (default), 1 for HLE')
+    parser.add_argument('--required', action='store_true', help='fail if the dumps are not provided')
     parser.add_argument('--launch', type=point, default=(34, 54), metavar='X,Y',
                         help='bottom screen position of an application on the HOME Menu, not one of the applets '
                              'along the top (default: the first slot, Health and Safety unless moved)')
@@ -260,6 +273,8 @@ def main():
 
     missing = [name for name in ('boot9', 'boot11', 'nand') if not getattr(args, name)]
     if missing:
+        if args.required:
+            parser.error('not provided: ' + ', '.join(missing))
         print('Firmware tests skipped; not provided: ' + ', '.join(missing))
         return 0
     for name in ('binary', 'boot9', 'boot11', 'nand', 'sd', 'mcu_ram', 'firm'):

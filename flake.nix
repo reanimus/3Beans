@@ -48,10 +48,18 @@
           };
         });
 
+      # A profile from `make pgo-profile`, which only an impure evaluation can see
+      pgoProfile =
+        let
+          path = builtins.getEnv "THREEBEANS_PROFILE";
+        in
+        if path == "" then null else builtins.path { inherit path; name = "3beans.profdata"; };
+
       mkThreebeans =
         pkgs:
+        { pgo ? false }:
         pkgs.stdenv.mkDerivation (finalAttrs: {
-          pname = "3beans";
+          pname = if pgo then "3beans-pgo" else "3beans";
           version = "unstable";
 
           src = pkgs.lib.cleanSourceWith {
@@ -86,6 +94,17 @@
           BUILD_DIRTY = if self ? rev then "clean" else if self ? dirtyRev then "dirty" else "unknown";
           SOURCE_DATE_EPOCH = toString (self.lastModified or 0);
 
+          # The profile-optimised variant has nothing to build from without a profile
+          preBuild = pkgs.lib.optionalString pgo (
+            if pgoProfile == null then ''
+              echo 'Set THREEBEANS_PROFILE to the absolute path of a profile from' >&2
+              echo '`make pgo-profile` and build with --impure, or use `nix run .#pgo`.' >&2
+              exit 1
+            '' else ''
+              makeFlagsArray+=("PGO_ARGS=-fprofile-use=${pgoProfile} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date")
+            ''
+          );
+
           enableParallelBuilding = true;
           doCheck = true;
           nativeCheckInputs = [ pkgs.python3 ];
@@ -116,12 +135,39 @@
         system:
         let
           pkgs = import nixpkgs { inherit system; };
-          threebeans = mkThreebeans pkgs;
+          threebeans = mkThreebeans pkgs { };
         in
         {
           default = threebeans;
           "3beans" = threebeans;
+          "3beans-pgo" = mkThreebeans pkgs { pgo = true; };
           "wxmac-static" = threebeans.wxWidgets;
+        }
+      );
+
+      # `nix run .#pgo -- <dumps as for test_firmware.py>` profiles in the checkout, then builds 3beans-pgo
+      apps = eachSystem (
+        system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+          script = pkgs.writeShellScript "3beans-pgo" ''
+            set -eu
+            if [ ! -f flake.nix ] || [ ! -f tests/test_firmware.py ]; then
+              echo 'Run this from a 3Beans checkout.' >&2
+              exit 1
+            fi
+            args=
+            for arg in "$@"; do args="$args $(printf '%q' "$arg")"; done
+            nix develop . -c make -j"$(getconf _NPROCESSORS_ONLN)" pgo-profile FIRMWARE_ARGS="$args"
+            THREEBEANS_PROFILE="$PWD/build/pgo/3beans.profdata" nix build '.#3beans-pgo' --impure
+            echo 'Built ./result/bin/3beans with the profile.'
+          '';
+        in
+        {
+          pgo = {
+            type = "app";
+            program = "${script}";
+          };
         }
       );
 
@@ -132,7 +178,9 @@
         in
         {
           default = pkgs.mkShell {
-            inputsFrom = [ (mkThreebeans pkgs) ];
+            inputsFrom = [ (mkThreebeans pkgs { }) ];
+            # llvm-profdata for `make pgo`, from the same LLVM as the stdenv's clang
+            packages = [ pkgs.llvmPackages.llvm ];
           };
         }
       );
