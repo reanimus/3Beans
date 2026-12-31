@@ -8575,6 +8575,7 @@ static void testGpuCacheDiagnostics(ScriptSession& session) {
             CalcMode modes[2] = {MODE_REPLACE, MODE_REPLACE};
             for (int i = 0; i < 6; ++i) {
                 render.setCombSrcs(i, srcs); render.setCombOpers(i, ops); render.setCombModes(i, modes);
+                render.setCombScale(i, 1, 1); // As the GPU registers set it on reset.
             }
             BlendOper blend[4] = {BLND_ONE, BLND_ZERO, BLND_ONE, BLND_ZERO};
             CalcMode add[2] = {MODE_ADD, MODE_ADD};
