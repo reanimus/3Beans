@@ -941,9 +941,8 @@ bool Cp15::coprocessorAllowed(CpuId id, unsigned number, bool user) const {
     return access == 3 || (access == 1 && !user);
 }
 
-void Cp15::advancePmu(CpuId id, unsigned cycles) {
+void Cp15::countPmu(CpuId id, unsigned cycles) {
     auto &p = pmu[id];
-    if (!(p.control & 1)) return;
     // DDI0360F 3.4.27: three CPU clocks from enable until counting starts.
     unsigned delayed = std::min(cycles, p.enableDelay);
     p.enableDelay -= delayed; cycles -= delayed;

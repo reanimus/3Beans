@@ -90,7 +90,7 @@ public:
 
     uint32_t readReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp, uint8_t opcode1 = 0);
     void writeReg(CpuId id, uint8_t cn, uint8_t cm, uint8_t cp, uint32_t value, uint8_t opcode1 = 0);
-    void advancePmu(CpuId id, unsigned cycles);
+    void advancePmu(CpuId id, unsigned cycles) { if (pmu[id].control & 1) countPmu(id, cycles); }
 
 private:
     friend class Core;
@@ -104,6 +104,7 @@ private:
         uint32_t control = 0, counter[3] = {}; // CCNT, PMN0, PMN1.
         unsigned divider = 0, enableDelay = 0;
     } pmu[4];
+    void countPmu(CpuId id, unsigned cycles);
 
     struct CacheLine {
         uint8_t valid = 0, dirty = 0, stale = 0, coherent = 0;

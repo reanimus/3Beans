@@ -85,6 +85,38 @@ void ArmInterp::stopCycles(Core *core) {
             core->arms[i].cycles = -1;
 }
 
+template <bool debug> FORCE_INLINE bool ArmInterp::stepCpu(Core &core, int i, int &cursor) {
+    // Run an instruction on a CPU that is due, and report whether execution has to stop there
+    if (debug && (core.beforeMask & BIT(i)) && core.beforeInstruction(CpuId(i))) return true;
+    if (debug) core.instructionAddress = core.arms[i].debugPc();
+    int ticks = core.arms[i].runOpcode<debug>();
+    if (debug) core.observingData = false;
+    ArmInterp& cpu = core.arms[i];
+    if (i == ARM9) cpu.cycles = core.globalCycles + ticks * 2;
+    else {
+        // CPU clocks, before scaling to scheduler master clocks.
+        // Halted WFI/WFE cores retire no instructions and do not
+        // advance their counters while in standby.
+        core.cp15.advancePmu(CpuId(i), ticks);
+        // Carry fractional master cycles across instructions at 2x/3x.
+        if (cpu.clockScale == 1) {
+            cpu.cycles = core.globalCycles + ticks; // The phase stays at zero
+        }
+        else {
+            unsigned scaled = ticks + cpu.clockPhase;
+            cpu.cycles = core.globalCycles + scaled / cpu.clockScale;
+            cpu.clockPhase = scaled % cpu.clockScale;
+        }
+    }
+    cursor = i + 1;
+    if (debug && (core.afterMask & BIT(i)) && core.afterInstruction(CpuId(i))) return true;
+    if (core.i2c.powerRequest()) {
+        core.running.store(false);
+        return true;
+    }
+    return false;
+}
+
 template <bool cores, bool dsp, bool debug> void ArmInterp::runFrame(Core &core) {
     if (core.i2c.powerRequest()) {
         core.running.store(false);
@@ -95,50 +127,34 @@ template <bool cores, bool dsp, bool debug> void ArmInterp::runFrame(Core &core)
     unsigned polls = core.pollInstructions;
     while (core.running.load()) {
         while (core.events[0].cycles > core.globalCycles) {
-            // Keep the cursor across debugger/host yields, including mid-cycle stops.
+            auto stop = [&]() {
+                // Keep the cursor across debugger/host yields, including mid-cycle stops.
+                core.schedulerCpu = cursor;
+                core.pollInstructions = polls;
+            };
+            if (!debug && cursor == 0) {
+                // A pass usually runs from the start, so the CPUs can be named instead of looked up
+                polls += cores ? 5 : 3;
+                if (polls >= 1024) {
+                    polls = 0;
+                    if (core.shouldYield && core.shouldYield()) return stop();
+                }
+                for (int i : { ARM11A, ARM11B })
+                    if (core.globalCycles >= core.arms[i].cycles && stepCpu<false>(core, i, cursor)) return stop();
+                if (cores)
+                    for (int i : { ARM11C, ARM11D })
+                        if (core.globalCycles >= core.arms[i].cycles && stepCpu<false>(core, i, cursor)) return stop();
+                if (core.globalCycles >= core.arms[ARM9].cycles && stepCpu<false>(core, ARM9, cursor)) return stop();
+                cursor = MAX_CPUS;
+            }
             while (cursor < MAX_CPUS) {
                 if (++polls >= 1024) {
                     polls = 0;
-                    if (core.shouldYield && core.shouldYield()) {
-                        core.schedulerCpu = cursor;
-                        core.pollInstructions = polls;
-                        return;
-                    }
+                    if (core.shouldYield && core.shouldYield()) return stop();
                 }
                 int i = cursor;
                 if ((i < 2 || i == ARM9 || cores) && core.globalCycles >= core.arms[i].cycles) {
-                    if (debug && (core.beforeMask & BIT(i)) && core.beforeInstruction(CpuId(i))) {
-                        core.schedulerCpu = cursor;
-                        core.pollInstructions = polls;
-                        return;
-                    }
-                    if (debug) core.instructionAddress = core.arms[i].debugPc();
-                    int ticks = core.arms[i].runOpcode<debug>();
-                    if (debug) core.observingData = false;
-                    ArmInterp& cpu = core.arms[i];
-                    if (i == ARM9) cpu.cycles = core.globalCycles + ticks * 2;
-                    else {
-                        // CPU clocks, before scaling to scheduler master clocks.
-                        // Halted WFI/WFE cores retire no instructions and do not
-                        // advance their counters while in standby.
-                        core.cp15.advancePmu(CpuId(i), ticks);
-                        // Carry fractional master cycles across instructions at 2x/3x.
-                        unsigned scaled = ticks + cpu.clockPhase;
-                        cpu.cycles = core.globalCycles + scaled / cpu.clockScale;
-                        cpu.clockPhase = scaled % cpu.clockScale;
-                    }
-                    ++cursor;
-                    if (debug && (core.afterMask & BIT(i)) && core.afterInstruction(CpuId(i))) {
-                        core.schedulerCpu = cursor;
-                        core.pollInstructions = polls;
-                        return;
-                    }
-                    if (core.i2c.powerRequest()) {
-                        core.running.store(false);
-                        core.schedulerCpu = cursor;
-                        core.pollInstructions = polls;
-                        return;
-                    }
+                    if (stepCpu<debug>(core, i, cursor)) return stop();
                 } else ++cursor;
                 if (!cores && cursor == ARM11C) cursor = ARM9;
             }
@@ -210,7 +226,7 @@ template <bool debug> FORCE_INLINE int ArmInterp::runOpcode() {
             pipelineFaults[1] = fetchFault;
             if (debug) core.observingData = true;
             // Execute a THUMB instruction
-            checkBlockAlignment(opcode, true);
+            if (thumbBlock) checkBlockAlignment(opcode, true);
             return (this->*thumbInstrs[(opcode >> 6) & 0x3FF])(opcode);
         }
         else { // ARM mode
@@ -224,7 +240,8 @@ template <bool debug> FORCE_INLINE int ArmInterp::runOpcode() {
                 case 0: return 1; // False
                 case 2: return handleReserved(opcode); // Reserved
                 default:
-                    if (undefinedCoprocessor(opcode)) return undefinedInstruction();
+                    // Only coprocessor encodings need to be checked for acceptance
+                    if ((opcode & 0x0C000000) == 0x0C000000 && undefinedCoprocessor(opcode)) return undefinedInstruction();
                     if ((opcode & 0x0E000090) == 0x00000090 && (opcode & 0x60)) {
                         // Addressing mode 3: odd doubleword pairs are Undefined
                         // on both cores. ARM946E-S also rejects P=0,W=1 for all
@@ -234,7 +251,7 @@ template <bool debug> FORCE_INLINE int ArmInterp::runOpcode() {
                         bool reserved9 = id == ARM9 && (opcode & (BIT(24) | BIT(21))) == BIT(21);
                         if (oddDouble || reserved9) return undefinedInstruction();
                     }
-                    checkBlockAlignment(opcode, false);
+                    if ((opcode & 0x0E000000) == 0x08000000) checkBlockAlignment(opcode, false);
                     return (this->*armInstrs[((opcode >> 16) & 0xFF0) | ((opcode >> 4) & 0xF)])(opcode);
             }
         }
@@ -330,12 +347,15 @@ void ArmInterp::flushPipeline() {
     if (cpsr & BIT(5)) { // THUMB mode
         *registers[15] &= ~0x1;
         pipeline[0] = getOpcode16(); pipelineFaults[0] = fetchFault;
-        *registers[15] += 2; pipeline[1] = getOpcode16(); pipelineFaults[1] = fetchFault;
+        // Fetch the second opcode as when running from one to the next
+        pipeline[1] = (((*registers[15] += 2) & 0x3FE) && pcData) ? U8TO16(pcData += 2, 0) : getOpcode16();
+        pipelineFaults[1] = fetchFault;
     }
     else { // ARM mode
         *registers[15] &= ~0x3;
         pipeline[0] = getOpcode32(); pipelineFaults[0] = fetchFault;
-        *registers[15] += 4; pipeline[1] = getOpcode32(); pipelineFaults[1] = fetchFault;
+        pipeline[1] = (((*registers[15] += 4) & 0x3FC) && pcData) ? U8TO32(pcData += 4, 0) : getOpcode32();
+        pipelineFaults[1] = fetchFault;
     }
 }
 

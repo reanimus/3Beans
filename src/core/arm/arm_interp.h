@@ -110,6 +110,7 @@ private:
     static const uint8_t bitCount[0x100];
 
     template <bool debug> int runOpcode();
+    template <bool debug> static bool stepCpu(Core &core, int i, int &cursor);
     uint16_t getOpcode16();
     uint32_t getOpcode32();
     void flushPipeline();
