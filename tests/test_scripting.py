@@ -53,6 +53,14 @@ def png_first_pixel(path):
     return raw[1:5]
 
 
+def reported_config_dir(stderr):
+    match = re.search(r'^Configuration directory: (.+)$', stderr, re.MULTILINE)
+    assert match, stderr
+    reported = Path(match.group(1))
+    assert reported.is_absolute(), stderr
+    return reported.resolve()
+
+
 def run_native_tests(executable, root):
     """Run each hardware test in its own process, then the timing-sensitive host checks alone."""
     # Generous, as exhaustive instruction matrices take far longer on slow machines
@@ -934,9 +942,9 @@ with tempfile.TemporaryDirectory(prefix='3beans-scripting-') as directory:
     result = subprocess.run([binary, *common, '--script', str(script)], cwd=root,
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 1 and result.stdout == 'result-data\n', result
-    for message in ('warning-data', 'logged-error', 'uncaught-error', 'stack traceback',
-                    'Configuration directory: ' + str(root)):
+    for message in ('warning-data', 'logged-error', 'uncaught-error', 'stack traceback'):
         assert message in result.stderr, result
+    assert reported_config_dir(result.stderr) == root.resolve(), result
     assert (root / '3beans.ini').read_text() == ini
 
     # Discovery: local ini, explicit directory over local ini, then platform default.
@@ -954,7 +962,7 @@ with tempfile.TemporaryDirectory(prefix='3beans-scripting-') as directory:
         result = subprocess.run([binary, '--headless', '--script', str(script), *args],
                                 cwd=cwd, env=discovery_env, capture_output=True, text=True, timeout=30)
         assert result.returncode == 0 and result.stdout == 'discovery-ok\n', result
-        assert 'Configuration directory: ' + str(expected) in result.stderr, result
+        assert reported_config_dir(result.stderr) == expected.resolve(), result
         assert ('using defaults' in result.stderr) == defaults, result
     assert not (empty_cwd / '3beans.ini').exists() and not platform_dir.exists()
 
